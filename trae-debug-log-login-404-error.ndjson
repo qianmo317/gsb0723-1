@@ -1,0 +1,4 @@
+{"sessionId": "login-404-error", "runId": "pre", "hypothesisId": "H1", "location": "main.ts:14", "msg": "[DEBUG] Starting bootstrap, calling setupMock()", "data": {}, "ts": 1779530294995}
+{"sessionId": "login-404-error", "runId": "pre", "hypothesisId": "H1", "location": "main.ts:18", "msg": "[DEBUG] setupMock() completed successfully", "data": {}, "ts": 1779530295016}
+{"sessionId": "login-404-error", "runId": "pre", "hypothesisId": "H1", "location": "main.ts:14", "msg": "[DEBUG] Starting bootstrap, calling setupMock()", "data": {}, "ts": 1779530362994}
+{"sessionId": "login-404-error", "runId": "pre", "hypothesisId": "H1", "location": "main.ts:18", "msg": "[DEBUG] setupMock() completed successfully", "data": {}, "ts": 1779530363064}

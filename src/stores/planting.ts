@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { getPlans, addPlan, updatePlan, deletePlan } from '@/api/planting'
 import type { PlantingPlan } from '@/types'
 
@@ -69,13 +69,33 @@ export const usePlantingStore = defineStore('planting', () => {
     }
   }
 
+  function getPlanById(id: string): PlantingPlan | undefined {
+    return plans.value.find(p => p.id === id)
+  }
+
+  function getPlansByPlotId(plotId: string): PlantingPlan[] {
+    return plans.value.filter(p => p.plotId === plotId)
+  }
+
+  const activePlans = computed(() =>
+    plans.value.filter(p => p.status !== 'harvested')
+  )
+
+  const harvestedPlans = computed(() =>
+    plans.value.filter(p => p.status === 'harvested')
+  )
+
   return {
     plans,
     loading,
     error,
+    activePlans,
+    harvestedPlans,
     fetchPlans,
     addPlan: addPlanAction,
     updatePlan: updatePlanAction,
-    deletePlan: deletePlanAction
+    deletePlan: deletePlanAction,
+    getPlanById,
+    getPlansByPlotId
   }
 })

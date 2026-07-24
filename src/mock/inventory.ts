@@ -1,5 +1,6 @@
 import Mock from 'mockjs'
 import type { Inventory, InventoryRecord, ApiResponse } from '@/types'
+import { natureFromCategory } from '@/types'
 import { useIndexedDB } from '@/composables/useIndexedDB'
 import { generateId } from '@/utils/generateId'
 
@@ -68,7 +69,7 @@ const recordRemarks = [
 
 function generateMockInventories(): Inventory[] {
   const inventories: Inventory[] = []
-  const count = Mock.Random.integer(15, 20)
+  const count = Mock.Random.integer(20, 28)
   const shuffledTemplates = [...inventoryTemplates].sort(() => Math.random() - 0.5).slice(0, count)
 
   shuffledTemplates.forEach((template) => {
@@ -78,16 +79,19 @@ function generateMockInventories(): Inventory[] {
       ? new Date(purchaseDate.getTime() + Mock.Random.integer(365, 1095) * 24 * 60 * 60 * 1000)
       : undefined
 
+    const isEquip = template.category === 'tool'
     inventories.push({
       id: generateId(),
       name: template.name,
       category: template.category,
-      quantity: Mock.Random.float(10, 1000, 1, 2),
+      nature: natureFromCategory(template.category),
+      quantity: Mock.Random.float(isEquip ? 2 : 10, isEquip ? 20 : 1000, 1, 2),
       unit: template.unit,
       warningThreshold: template.warningThreshold,
       supplier: suppliers[Mock.Random.integer(0, suppliers.length - 1)],
       purchaseDate: purchaseDate.toISOString().split('T')[0],
       expiryDate: expiryDate?.toISOString().split('T')[0],
+      usageCount: isEquip ? Mock.Random.integer(0, 50) : 0,
       remark: Mock.Random.boolean() ? recordRemarks[Mock.Random.integer(0, recordRemarks.length - 1)] : undefined
     })
   })
@@ -99,6 +103,7 @@ function generateMockInventoryRecords(inventories: Inventory[]): InventoryRecord
   const records: InventoryRecord[] = []
 
   inventories.forEach((inventory) => {
+    if (inventory.nature === 'equipment') return
     const recordCount = Mock.Random.integer(2, 5)
     for (let i = 0; i < recordCount; i++) {
       const type = recordTypes[Mock.Random.integer(0, 1)]
@@ -113,6 +118,7 @@ function generateMockInventoryRecords(inventories: Inventory[]): InventoryRecord
         quantity,
         operator: operators[Mock.Random.integer(0, operators.length - 1)],
         date: date.toISOString().split('T')[0],
+        source: 'manual',
         remark: recordRemarks[Mock.Random.integer(0, recordRemarks.length - 1)]
       })
     }
@@ -144,13 +150,32 @@ async function initializeMockData() {
     await bulkAdd<InventoryRecord>('inventory_records', mockRecords)
     cachedRecords = mockRecords
   } else {
-    cachedInventories = inventories
+    cachedInventories = inventories.map(inv => ({
+      ...inv,
+      nature: inv.nature || natureFromCategory(inv.category),
+      usageCount: inv.usageCount || 0
+    }))
     cachedRecords = await getAll<InventoryRecord>('inventory_records')
   }
 }
 
 function sortRecordsByDate(records: InventoryRecord[]): InventoryRecord[] {
   return [...records].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+}
+
+export function getCachedInventories(): Inventory[] {
+  return cachedInventories
+}
+
+export function getCachedInventoryRecords(): InventoryRecord[] {
+  return cachedRecords
+}
+
+export function updateCachedInventory(inventory: Inventory) {
+  const idx = cachedInventories.findIndex(i => i.id === inventory.id)
+  if (idx !== -1) {
+    cachedInventories[idx] = inventory
+  }
 }
 
 export function setupInventoryMock() {
@@ -173,7 +198,7 @@ export function setupInventoryMock() {
     } as ApiResponse<Inventory[]>
   })
 
-  Mock.mock(RegExp('/api/inventory/[^/]+$'), 'get', function(options: any) {
+  Mock.mock(RegExp('/api/inventory/(?!records$)[^/]+$'), 'get', function(options: any) {
     const id = options.url.split('/').pop()
     const inventory = cachedInventories.find(i => i.id === id)
 
@@ -197,7 +222,9 @@ export function setupInventoryMock() {
 
     const newInventory: Inventory = {
       ...body,
-      id: generateId()
+      id: generateId(),
+      nature: body.nature || natureFromCategory(body.category),
+      usageCount: body.usageCount || 0
     }
 
     cachedInventories.push(newInventory)
@@ -209,7 +236,7 @@ export function setupInventoryMock() {
     } as ApiResponse<Inventory>
   })
 
-  Mock.mock(RegExp('/api/inventory/[^/]+$'), 'put', function(options: any) {
+  Mock.mock(RegExp('/api/inventory/(?!records$)[^/]+$'), 'put', function(options: any) {
     const id = options.url.split('/').pop()
     const body: Partial<Inventory> = JSON.parse(options.body)
 
@@ -225,7 +252,8 @@ export function setupInventoryMock() {
     const updatedInventory: Inventory = {
       ...cachedInventories[index],
       ...body,
-      id
+      id,
+      nature: body.nature || cachedInventories[index].nature || natureFromCategory(body.category || cachedInventories[index].category)
     }
 
     cachedInventories[index] = updatedInventory
@@ -237,7 +265,7 @@ export function setupInventoryMock() {
     } as ApiResponse<Inventory>
   })
 
-  Mock.mock(RegExp('/api/inventory/[^/]+$'), 'delete', function(options: any) {
+  Mock.mock(RegExp('/api/inventory/(?!records$)[^/]+$'), 'delete', function(options: any) {
     const id = options.url.split('/').pop()
 
     const index = cachedInventories.findIndex(i => i.id === id)
@@ -279,24 +307,51 @@ export function setupInventoryMock() {
   Mock.mock('/api/inventory/records', 'post', function(options: any) {
     const body: Omit<InventoryRecord, 'id'> = JSON.parse(options.body)
 
+    const inventoryIndex = cachedInventories.findIndex(i => i.id === body.inventoryId)
+    if (inventoryIndex === -1) {
+      return {
+        code: 404,
+        message: '农资不存在',
+        data: null
+      } as ApiResponse<null>
+    }
+
+    const inventory = cachedInventories[inventoryIndex]
+
+    if (body.type === 'out') {
+      if (inventory.nature === 'equipment') {
+        return {
+          code: 400,
+          message: '农具不能扣减数量，只能登记使用次数',
+          data: null
+        } as ApiResponse<null>
+      }
+      if (body.quantity > inventory.quantity) {
+        return {
+          code: 400,
+          message: `库存不足：当前库存 ${inventory.quantity} ${inventory.unit}，出库 ${body.quantity} ${inventory.unit}`,
+          data: null
+        } as ApiResponse<null>
+      }
+    }
+
     const newRecord: InventoryRecord = {
       ...body,
-      id: generateId()
+      id: generateId(),
+      source: body.source || 'manual'
     }
 
     cachedRecords.push(newRecord)
     add<InventoryRecord>('inventory_records', newRecord).catch(console.error)
 
-    const inventoryIndex = cachedInventories.findIndex(i => i.id === newRecord.inventoryId)
-    if (inventoryIndex !== -1) {
-      const inventory = cachedInventories[inventoryIndex]
-      const updatedQuantity = newRecord.type === 'in'
-        ? inventory.quantity + newRecord.quantity
-        : inventory.quantity - newRecord.quantity
+    if (inventory.nature !== 'equipment') {
+      const updatedQuantity = body.type === 'in'
+        ? inventory.quantity + body.quantity
+        : inventory.quantity - body.quantity
 
       const updatedInventory = {
         ...inventory,
-        quantity: Math.max(0, updatedQuantity)
+        quantity: Math.round(updatedQuantity * 100) / 100
       }
       cachedInventories[inventoryIndex] = updatedInventory
       put<Inventory>('inventories', updatedInventory).catch(console.error)

@@ -1,9 +1,9 @@
 import Mock from 'mockjs'
-import type { PlantingPlan, Plot, ApiResponse } from '@/types'
+import type { PlantingPlan, Plot, Inventory, PlannedInput, ApiResponse } from '@/types'
 import { useIndexedDB } from '@/composables/useIndexedDB'
 import { generateId } from '@/utils/generateId'
 
-const { getAll, add, put, remove, get, checkAndInitialize, bulkAdd, getByIndex } = useIndexedDB()
+const { getAll, add, put, remove, checkAndInitialize, bulkAdd } = useIndexedDB()
 
 const cropTypes = [
   '水稻', '小麦', '玉米', '大豆', '花生', '棉花', '油菜', '甘蔗',
@@ -50,6 +50,7 @@ const remarks = [
 
 let cachedPlans: PlantingPlan[] = []
 let cachedPlots: Plot[] = []
+let cachedInventories: Inventory[] = []
 
 function getPlotNameMap(): Map<string, string> {
   return new Map(cachedPlots.map(p => [p.id, p.name]))
@@ -59,7 +60,8 @@ function addPlotNameToPlan(plan: PlantingPlan): PlantingPlan {
   const plotMap = getPlotNameMap()
   return {
     ...plan,
-    plotName: plan.plotName || plotMap.get(plan.plotId)
+    plotName: plan.plotName || plotMap.get(plan.plotId),
+    plannedInputs: plan.plannedInputs || []
   }
 }
 
@@ -67,6 +69,7 @@ async function preloadData() {
   try {
     cachedPlans = await getAll<PlantingPlan>('planting_plans')
     cachedPlots = await getAll<Plot>('plots')
+    cachedInventories = await getAll<Inventory>('inventories')
   } catch (e) {
     console.error('preloadData error:', e)
   }
@@ -75,6 +78,59 @@ async function preloadData() {
 function getRandomPlotId(): string {
   if (cachedPlots.length === 0) return generateId()
   return cachedPlots[Mock.Random.integer(0, cachedPlots.length - 1)].id
+}
+
+function pickInventoryByCategory(category: string): Inventory | null {
+  const items = cachedInventories.filter(i => i.category === category)
+  if (items.length === 0) return null
+  return items[Mock.Random.integer(0, items.length - 1)]
+}
+
+function generatePlannedInputs(): PlannedInput[] {
+  const inputs: PlannedInput[] = []
+
+  const seed = pickInventoryByCategory('seed')
+  if (seed) {
+    inputs.push({
+      inventoryId: seed.id,
+      inventoryName: seed.name,
+      category: 'seed',
+      plannedQuantity: Mock.Random.float(5, 100, 1, 2),
+      unit: seed.unit
+    })
+  }
+
+  const fertCount = Mock.Random.integer(1, 2)
+  const fertilizers = cachedInventories.filter(i => i.category === 'fertilizer')
+  for (let i = 0; i < Math.min(fertCount, fertilizers.length); i++) {
+    const fert = fertilizers[Mock.Random.integer(0, fertilizers.length - 1)]
+    if (fert && !inputs.find(x => x.inventoryId === fert.id)) {
+      inputs.push({
+        inventoryId: fert.id,
+        inventoryName: fert.name,
+        category: 'fertilizer',
+        plannedQuantity: Mock.Random.float(5, 80, 1, 2),
+        unit: fert.unit
+      })
+    }
+  }
+
+  const pestCount = Mock.Random.integer(0, 2)
+  const pesticides = cachedInventories.filter(i => i.category === 'pesticide')
+  for (let i = 0; i < pestCount; i++) {
+    const pest = pesticides[Mock.Random.integer(0, pesticides.length - 1)]
+    if (pest && !inputs.find(x => x.inventoryId === pest.id)) {
+      inputs.push({
+        inventoryId: pest.id,
+        inventoryName: pest.name,
+        category: 'pesticide',
+        plannedQuantity: Mock.Random.float(2, 30, 1, 2),
+        unit: pest.unit
+      })
+    }
+  }
+
+  return inputs
 }
 
 function generateMockPlantingPlans(): PlantingPlan[] {
@@ -109,6 +165,7 @@ function generateMockPlantingPlans(): PlantingPlan[] {
       status,
       expectedYield: Mock.Random.float(500, 10000, 1, 2),
       actualYield: status === 'harvested' ? Mock.Random.float(400, 12000, 1, 2) : undefined,
+      plannedInputs: generatePlannedInputs(),
       remark: remarks[Mock.Random.integer(0, remarks.length - 1)],
       createdAt: createdAt.toISOString()
     }
@@ -121,13 +178,30 @@ function generateMockPlantingPlans(): PlantingPlan[] {
 
 async function initializeMockData() {
   cachedPlots = await getAll<Plot>('plots')
+  cachedInventories = await getAll<Inventory>('inventories')
   const plans = await getAll<PlantingPlan>('planting_plans')
   if (plans.length === 0) {
     const mockPlans = generateMockPlantingPlans()
     await bulkAdd<PlantingPlan>('planting_plans', mockPlans)
     cachedPlans = mockPlans
   } else {
-    cachedPlans = plans
+    cachedPlans = plans.map(p => ({
+      ...p,
+      plannedInputs: p.plannedInputs || []
+    }))
+  }
+}
+
+export function getCachedPlans(): PlantingPlan[] {
+  return cachedPlans
+}
+
+export function updateCachedPlan(plan: PlantingPlan) {
+  const idx = cachedPlans.findIndex(p => p.id === plan.id)
+  if (idx !== -1) {
+    cachedPlans[idx] = plan
+  } else {
+    cachedPlans.push(plan)
   }
 }
 
@@ -179,6 +253,7 @@ export function setupPlantingMock() {
     const newPlan: PlantingPlan = {
       ...body,
       id: generateId(),
+      plannedInputs: body.plannedInputs || [],
       createdAt: new Date().toISOString()
     }
 
@@ -187,7 +262,7 @@ export function setupPlantingMock() {
     return {
       code: 200,
       message: '创建成功',
-      data: newPlan
+      data: addPlotNameToPlan(newPlan)
     } as ApiResponse<PlantingPlan>
   })
 
@@ -207,7 +282,8 @@ export function setupPlantingMock() {
     const updatedPlan: PlantingPlan = {
       ...cachedPlans[index],
       ...body,
-      id
+      id,
+      plannedInputs: body.plannedInputs || cachedPlans[index].plannedInputs || []
     }
 
     cachedPlans[index] = updatedPlan
@@ -215,7 +291,7 @@ export function setupPlantingMock() {
     return {
       code: 200,
       message: '更新成功',
-      data: updatedPlan
+      data: addPlotNameToPlan(updatedPlan)
     } as ApiResponse<PlantingPlan>
   })
 

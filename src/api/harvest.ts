@@ -51,3 +51,10 @@ export function getRecordsByPlot(plotId: string): Promise<HarvestRecord[]> {
     method: 'get'
   })
 }
+
+export function getRecordsByPlan(planId: string): Promise<HarvestRecord[]> {
+  return request<HarvestRecord[]>({
+    url: `/harvest/plan/${planId}`,
+    method: 'get'
+  })
+}

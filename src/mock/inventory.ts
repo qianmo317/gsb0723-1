@@ -66,23 +66,38 @@ const recordRemarks = [
   '报废处理'
 ]
 
+let cachedInventories: Inventory[] = []
+let cachedRecords: InventoryRecord[] = []
+
+async function preloadData() {
+  try {
+    cachedInventories = await getAll<Inventory>('inventories')
+    cachedRecords = await getAll<InventoryRecord>('inventory_records')
+  } catch (e) {
+    console.error('preloadData error:', e)
+  }
+}
+
 function generateMockInventories(): Inventory[] {
   const inventories: Inventory[] = []
-  const count = Mock.Random.integer(15, 20)
+  const count = Mock.Random.integer(18, 24)
   const shuffledTemplates = [...inventoryTemplates].sort(() => Math.random() - 0.5).slice(0, count)
 
   shuffledTemplates.forEach((template) => {
     const now = new Date()
     const purchaseDate = new Date(now.getTime() - Mock.Random.integer(0, 180) * 24 * 60 * 60 * 1000)
-    const expiryDate = template.category === 'pesticide' || template.category === 'seed'
-      ? new Date(purchaseDate.getTime() + Mock.Random.integer(365, 1095) * 24 * 60 * 60 * 1000)
+    const hasExpiry = template.category === 'pesticide' || template.category === 'seed'
+    const expiryDate = hasExpiry
+      ? new Date(purchaseDate.getTime() + Mock.Random.integer(-30, 1095) * 24 * 60 * 60 * 1000)
       : undefined
 
     inventories.push({
       id: generateId(),
       name: template.name,
       category: template.category,
-      quantity: Mock.Random.float(10, 1000, 1, 2),
+      quantity: template.category === 'tool'
+        ? Mock.Random.integer(2, 20)
+        : Mock.Random.float(20, 500, 1, 2),
       unit: template.unit,
       warningThreshold: template.warningThreshold,
       supplier: suppliers[Mock.Random.integer(0, suppliers.length - 1)],
@@ -99,7 +114,8 @@ function generateMockInventoryRecords(inventories: Inventory[]): InventoryRecord
   const records: InventoryRecord[] = []
 
   inventories.forEach((inventory) => {
-    const recordCount = Mock.Random.integer(2, 5)
+    if (inventory.category === 'tool') return
+    const recordCount = Mock.Random.integer(2, 4)
     for (let i = 0; i < recordCount; i++) {
       const type = recordTypes[Mock.Random.integer(0, 1)]
       const quantity = Mock.Random.float(1, inventory.quantity * 0.3, 1, 2)
@@ -113,24 +129,13 @@ function generateMockInventoryRecords(inventories: Inventory[]): InventoryRecord
         quantity,
         operator: operators[Mock.Random.integer(0, operators.length - 1)],
         date: date.toISOString().split('T')[0],
+        source: 'manual',
         remark: recordRemarks[Mock.Random.integer(0, recordRemarks.length - 1)]
       })
     }
   })
 
   return records.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
-}
-
-let cachedInventories: Inventory[] = []
-let cachedRecords: InventoryRecord[] = []
-
-async function preloadData() {
-  try {
-    cachedInventories = await getAll<Inventory>('inventories')
-    cachedRecords = await getAll<InventoryRecord>('inventory_records')
-  } catch (e) {
-    console.error('preloadData error:', e)
-  }
 }
 
 async function initializeMockData() {
@@ -158,154 +163,106 @@ export function setupInventoryMock() {
   preloadData()
 
   Mock.mock(RegExp('/api/inventory\\?.*'), 'get', function() {
-    return {
-      code: 200,
-      message: '获取成功',
-      data: cachedInventories
-    } as ApiResponse<Inventory[]>
+    return { code: 200, message: '获取成功', data: cachedInventories } as ApiResponse<Inventory[]>
   })
 
   Mock.mock('/api/inventory', 'get', function() {
-    return {
-      code: 200,
-      message: '获取成功',
-      data: cachedInventories
-    } as ApiResponse<Inventory[]>
+    return { code: 200, message: '获取成功', data: cachedInventories } as ApiResponse<Inventory[]>
   })
 
   Mock.mock(RegExp('/api/inventory/[^/]+$'), 'get', function(options: any) {
     const id = options.url.split('/').pop()
     const inventory = cachedInventories.find(i => i.id === id)
-
     if (!inventory) {
-      return {
-        code: 404,
-        message: '库存不存在',
-        data: null
-      } as ApiResponse<null>
+      return { code: 404, message: '库存不存在', data: null } as ApiResponse<null>
     }
-
-    return {
-      code: 200,
-      message: '获取成功',
-      data: inventory
-    } as ApiResponse<Inventory>
+    return { code: 200, message: '获取成功', data: inventory } as ApiResponse<Inventory>
   })
 
   Mock.mock('/api/inventory', 'post', function(options: any) {
     const body: Omit<Inventory, 'id'> = JSON.parse(options.body)
-
-    const newInventory: Inventory = {
-      ...body,
-      id: generateId()
-    }
-
+    const newInventory: Inventory = { ...body, id: generateId() }
     cachedInventories.push(newInventory)
     add<Inventory>('inventories', newInventory).catch(console.error)
-    return {
-      code: 200,
-      message: '创建成功',
-      data: newInventory
-    } as ApiResponse<Inventory>
+    return { code: 200, message: '创建成功', data: newInventory } as ApiResponse<Inventory>
   })
 
   Mock.mock(RegExp('/api/inventory/[^/]+$'), 'put', function(options: any) {
     const id = options.url.split('/').pop()
     const body: Partial<Inventory> = JSON.parse(options.body)
-
     const index = cachedInventories.findIndex(i => i.id === id)
     if (index === -1) {
-      return {
-        code: 404,
-        message: '库存不存在',
-        data: null
-      } as ApiResponse<null>
+      return { code: 404, message: '库存不存在', data: null } as ApiResponse<null>
     }
-
-    const updatedInventory: Inventory = {
-      ...cachedInventories[index],
-      ...body,
-      id
-    }
-
+    const updatedInventory: Inventory = { ...cachedInventories[index], ...body, id }
     cachedInventories[index] = updatedInventory
     put<Inventory>('inventories', updatedInventory).catch(console.error)
-    return {
-      code: 200,
-      message: '更新成功',
-      data: updatedInventory
-    } as ApiResponse<Inventory>
+    return { code: 200, message: '更新成功', data: updatedInventory } as ApiResponse<Inventory>
   })
 
   Mock.mock(RegExp('/api/inventory/[^/]+$'), 'delete', function(options: any) {
     const id = options.url.split('/').pop()
-
     const index = cachedInventories.findIndex(i => i.id === id)
     if (index === -1) {
-      return {
-        code: 404,
-        message: '库存不存在',
-        data: null
-      } as ApiResponse<null>
+      return { code: 404, message: '库存不存在', data: null } as ApiResponse<null>
     }
-
     cachedInventories.splice(index, 1)
     remove('inventories', id).catch(console.error)
-    return {
-      code: 200,
-      message: '删除成功',
-      data: null
-    } as ApiResponse<null>
+    return { code: 200, message: '删除成功', data: null } as ApiResponse<null>
   })
 
   Mock.mock(RegExp('/api/inventory/[^/]+/records'), 'get', function(options: any) {
     const inventoryId = options.url.split('/')[3]
     const records = cachedRecords.filter(r => r.inventoryId === inventoryId)
-    return {
-      code: 200,
-      message: '获取成功',
-      data: sortRecordsByDate(records)
-    } as ApiResponse<InventoryRecord[]>
+    return { code: 200, message: '获取成功', data: sortRecordsByDate(records) } as ApiResponse<InventoryRecord[]>
   })
 
   Mock.mock('/api/inventory/records', 'get', function() {
-    return {
-      code: 200,
-      message: '获取成功',
-      data: sortRecordsByDate(cachedRecords)
-    } as ApiResponse<InventoryRecord[]>
+    return { code: 200, message: '获取成功', data: sortRecordsByDate(cachedRecords) } as ApiResponse<InventoryRecord[]>
   })
 
   Mock.mock('/api/inventory/records', 'post', function(options: any) {
     const body: Omit<InventoryRecord, 'id'> = JSON.parse(options.body)
-
-    const newRecord: InventoryRecord = {
-      ...body,
-      id: generateId()
-    }
-
+    const newRecord: InventoryRecord = { ...body, id: generateId(), source: body.source || 'manual' }
     cachedRecords.push(newRecord)
     add<InventoryRecord>('inventory_records', newRecord).catch(console.error)
 
     const inventoryIndex = cachedInventories.findIndex(i => i.id === newRecord.inventoryId)
     if (inventoryIndex !== -1) {
       const inventory = cachedInventories[inventoryIndex]
-      const updatedQuantity = newRecord.type === 'in'
-        ? inventory.quantity + newRecord.quantity
-        : inventory.quantity - newRecord.quantity
-
-      const updatedInventory = {
-        ...inventory,
-        quantity: Math.max(0, updatedQuantity)
+      if (inventory.category !== 'tool') {
+        const updatedQuantity = newRecord.type === 'in'
+          ? inventory.quantity + newRecord.quantity
+          : Math.max(0, inventory.quantity - newRecord.quantity)
+        const updatedInventory = { ...inventory, quantity: updatedQuantity }
+        cachedInventories[inventoryIndex] = updatedInventory
+        put<Inventory>('inventories', updatedInventory).catch(console.error)
       }
-      cachedInventories[inventoryIndex] = updatedInventory
-      put<Inventory>('inventories', updatedInventory).catch(console.error)
     }
 
-    return {
-      code: 200,
-      message: '记录成功',
-      data: newRecord
-    } as ApiResponse<InventoryRecord>
+    return { code: 200, message: '记录成功', data: newRecord } as ApiResponse<InventoryRecord>
+  })
+
+  Mock.mock(RegExp('/api/inventory/batch-update$'), 'post', function(options: any) {
+    const body: { updates: { id: string; quantity: number }[]; records: Omit<InventoryRecord, 'id'>[] } = JSON.parse(options.body)
+
+    for (const update of body.updates) {
+      const idx = cachedInventories.findIndex(i => i.id === update.id)
+      if (idx !== -1) {
+        const updated = { ...cachedInventories[idx], quantity: Math.max(0, update.quantity) }
+        cachedInventories[idx] = updated
+        put<Inventory>('inventories', updated).catch(console.error)
+      }
+    }
+
+    const newRecords: InventoryRecord[] = []
+    for (const rec of body.records) {
+      const newRec: InventoryRecord = { ...rec, id: generateId() }
+      cachedRecords.push(newRec)
+      newRecords.push(newRec)
+      add<InventoryRecord>('inventory_records', newRec).catch(console.error)
+    }
+
+    return { code: 200, message: '批量更新成功', data: { records: newRecords } } as ApiResponse<{ records: InventoryRecord[] }>
   })
 }

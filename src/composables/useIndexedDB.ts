@@ -1,7 +1,7 @@
 import { ref } from 'vue'
 
 const DB_NAME = 'farm_management_db'
-const DB_VERSION = 1
+const DB_VERSION = 2
 
 interface StoreConfig {
   name: string
@@ -46,13 +46,16 @@ const STORES: StoreConfig[] = [
     indexes: [
       { name: 'inventoryId', keyPath: 'inventoryId' },
       { name: 'type', keyPath: 'type' },
-      { name: 'date', keyPath: 'date' }
+      { name: 'date', keyPath: 'date' },
+      { name: 'harvestRecordId', keyPath: 'harvestRecordId' },
+      { name: 'planId', keyPath: 'planId' }
     ]
   },
   {
     name: 'harvest_records',
     keyPath: 'id',
     indexes: [
+      { name: 'planId', keyPath: 'planId' },
       { name: 'plotId', keyPath: 'plotId' },
       { name: 'crop', keyPath: 'crop' },
       { name: 'harvestDate', keyPath: 'harvestDate' }
@@ -83,17 +86,19 @@ export function useIndexedDB() {
 
       request.onupgradeneeded = (event) => {
         const db = (event.target as IDBOpenDBRequest).result
+
         STORES.forEach((store) => {
-          if (!db.objectStoreNames.contains(store.name)) {
-            const objectStore = db.createObjectStore(store.name, {
-              keyPath: store.keyPath
-            })
-            store.indexes?.forEach((idx) => {
-              objectStore.createIndex(idx.name, idx.keyPath, {
-                unique: idx.unique || false
-              })
-            })
+          if (db.objectStoreNames.contains(store.name)) {
+            db.deleteObjectStore(store.name)
           }
+          const objectStore = db.createObjectStore(store.name, {
+            keyPath: store.keyPath
+          })
+          store.indexes?.forEach((idx) => {
+            objectStore.createIndex(idx.name, idx.keyPath, {
+              unique: idx.unique || false
+            })
+          })
         })
       }
     })
@@ -191,16 +196,71 @@ export function useIndexedDB() {
       const store = transaction.objectStore(storeName)
 
       let completed = 0
+      let hasError = false
       data.forEach((item) => {
         const request = store.add(item)
         request.onsuccess = () => {
           completed++
-          if (completed === data.length) {
+          if (completed === data.length && !hasError) {
             resolve(data)
           }
         }
-        request.onerror = () => reject(request.error)
+        request.onerror = () => {
+          if (!hasError) {
+            hasError = true
+            reject(request.error)
+          }
+        }
       })
+    })
+  }
+
+  function bulkPut<T>(storeName: string, data: T[]): Promise<T[]> {
+    return new Promise(async (resolve, reject) => {
+      const db = await openDB()
+      const transaction = db.transaction(storeName, 'readwrite')
+      const store = transaction.objectStore(storeName)
+
+      let completed = 0
+      let hasError = false
+      data.forEach((item) => {
+        const request = store.put(item)
+        request.onsuccess = () => {
+          completed++
+          if (completed === data.length && !hasError) {
+            resolve(data)
+          }
+        }
+        request.onerror = () => {
+          if (!hasError) {
+            hasError = true
+            reject(request.error)
+          }
+        }
+      })
+    })
+  }
+
+  function executeTransaction(
+    storeNames: string[],
+    mode: 'readonly' | 'readwrite',
+    callback: (stores: IDBObjectStore[]) => Promise<void>
+  ): Promise<void> {
+    return new Promise(async (resolve, reject) => {
+      const db = await openDB()
+      const transaction = db.transaction(storeNames, mode)
+
+      transaction.oncomplete = () => resolve()
+      transaction.onerror = () => reject(transaction.error)
+      transaction.onabort = () => reject(transaction.error)
+
+      const stores = storeNames.map(name => transaction.objectStore(name))
+      try {
+        await callback(stores)
+      } catch (e) {
+        transaction.abort()
+        reject(e)
+      }
     })
   }
 
@@ -243,6 +303,8 @@ export function useIndexedDB() {
     remove,
     getByIndex,
     bulkAdd,
+    bulkPut,
+    executeTransaction,
     checkAndInitialize
   }
 }

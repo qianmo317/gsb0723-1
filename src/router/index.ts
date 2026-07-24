@@ -48,6 +48,12 @@ const routes: RouteRecordRaw[] = [
         name: 'Harvest',
         component: () => import('@/views/Harvest.vue'),
         meta: { title: '采收记录', icon: '🌾' }
+      },
+      {
+        path: 'cost-report',
+        name: 'CostReport',
+        component: () => import('@/views/CostReport.vue'),
+        meta: { title: '成本报表', icon: '📊' }
       }
     ]
   }

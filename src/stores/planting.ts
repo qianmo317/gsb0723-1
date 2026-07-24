@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { getPlans, addPlan, updatePlan, deletePlan } from '@/api/planting'
-import type { PlantingPlan } from '@/types'
+import { getPlans, addPlan, updatePlan, deletePlan, updatePlanMaterials } from '@/api/planting'
+import type { PlantingPlan, PlanMaterial } from '@/types'
 
 export const usePlantingStore = defineStore('planting', () => {
   const plans = ref<PlantingPlan[]>([])
@@ -22,7 +22,18 @@ export const usePlantingStore = defineStore('planting', () => {
     }
   }
 
-  async function addPlanAction(data: Omit<PlantingPlan, 'id' | 'createdAt'>): Promise<PlantingPlan> {
+  async function addPlanAction(data: {
+    plotId: string
+    plotName?: string
+    crop: string
+    variety: string
+    plantDate: string
+    expectedHarvestDate: string
+    status: PlantingPlan['status']
+    expectedYield: number
+    materials: PlanMaterial[]
+    remark?: string
+  }): Promise<PlantingPlan> {
     loading.value = true
     error.value = null
     try {
@@ -55,6 +66,24 @@ export const usePlantingStore = defineStore('planting', () => {
     }
   }
 
+  async function updatePlanMaterialsAction(id: string, materials: PlanMaterial[]): Promise<PlantingPlan> {
+    loading.value = true
+    error.value = null
+    try {
+      const res = await updatePlanMaterials(id, materials)
+      const index = plans.value.findIndex(item => item.id === id)
+      if (index !== -1) {
+        plans.value[index] = res
+      }
+      return res
+    } catch (err: any) {
+      error.value = err.message || '更新农资预算失败'
+      throw err
+    } finally {
+      loading.value = false
+    }
+  }
+
   async function deletePlanAction(id: string): Promise<void> {
     loading.value = true
     error.value = null
@@ -69,6 +98,26 @@ export const usePlantingStore = defineStore('planting', () => {
     }
   }
 
+  function getPlanById(id: string): PlantingPlan | undefined {
+    return plans.value.find(p => p.id === id)
+  }
+
+  function getActivePlans(): PlantingPlan[] {
+    return plans.value.filter(p => p.status === 'planting' || p.status === 'growing' || p.status === 'harvesting')
+  }
+
+  function getPlanConsumableMaterials(planId: string): PlanMaterial[] {
+    const plan = plans.value.find(p => p.id === planId)
+    if (!plan) return []
+    return plan.materials.filter(m => m.category !== 'tool')
+  }
+
+  function getPlanToolMaterials(planId: string): PlanMaterial[] {
+    const plan = plans.value.find(p => p.id === planId)
+    if (!plan) return []
+    return plan.materials.filter(m => m.category === 'tool')
+  }
+
   return {
     plans,
     loading,
@@ -76,6 +125,11 @@ export const usePlantingStore = defineStore('planting', () => {
     fetchPlans,
     addPlan: addPlanAction,
     updatePlan: updatePlanAction,
-    deletePlan: deletePlanAction
+    updatePlanMaterials: updatePlanMaterialsAction,
+    deletePlan: deletePlanAction,
+    getPlanById,
+    getActivePlans,
+    getPlanConsumableMaterials,
+    getPlanToolMaterials
   }
 })

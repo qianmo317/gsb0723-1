@@ -1,169 +1,129 @@
 import Mock from 'mockjs'
-import type { HarvestRecord, HarvestStatistics, Plot, PlantingPlan, ApiResponse } from '@/types'
+import type {
+  HarvestRecord,
+  HarvestStatistics,
+  Plot,
+  PlantingPlan,
+  ApiResponse,
+  ValidationError,
+  CostReportItem,
+  ToolUsage
+} from '@/types'
+import type { Inventory, InventoryRecord } from '@/types'
 import { useIndexedDB } from '@/composables/useIndexedDB'
 import { generateId } from '@/utils/generateId'
+import {
+  validateHarvest,
+  createHarvestRecord,
+  rollbackHarvest,
+  recalculateHarvest,
+  generateCostReport,
+  previewEditDeductions
+} from '@/services/harvestService'
 
-const { getAll, add, put, remove, get, checkAndInitialize, bulkAdd, getByIndex } = useIndexedDB()
-
-type QualityLevel = 'excellent' | 'good' | 'average' | 'poor'
-
-const cropTypes = [
-  '水稻', '小麦', '玉米', '大豆', '花生', '棉花', '油菜', '甘蔗',
-  '番茄', '黄瓜', '茄子', '辣椒', '白菜', '萝卜', '土豆', '红薯',
-  '苹果', '梨', '桃', '葡萄', '草莓', '西瓜', '甜瓜', '柑橘'
-]
-
-const units = ['公斤', '吨', '斤', '千克']
-const qualities: QualityLevel[] = ['excellent', 'good', 'average', 'poor']
-const harvesters = ['张三', '李四', '王五', '赵六', '钱七', '孙八', '周九', '吴十', '郑十一', '王十二']
-const remarks = [
-  '丰收年，品质优良',
-  '受天气影响，产量略低',
-  '病虫害较轻，品质良好',
-  '采用新种植技术，产量提高',
-  '有机种植，品质上乘',
-  '机械化采收，效率高',
-  '人工精选，品质保证',
-  '晚收一周，甜度增加',
-  '早收，避免雨季',
-  '正常采收，品质稳定'
-]
-
-const monthlyDistribution = [
-  { month: 1, weight: 3 },
-  { month: 2, weight: 4 },
-  { month: 3, weight: 6 },
-  { month: 4, weight: 8 },
-  { month: 5, weight: 12 },
-  { month: 6, weight: 15 },
-  { month: 7, weight: 18 },
-  { month: 8, weight: 16 },
-  { month: 9, weight: 14 },
-  { month: 10, weight: 10 },
-  { month: 11, weight: 7 },
-  { month: 12, weight: 4 }
-]
-
-function getWeightedRandomMonth(): number {
-  const totalWeight = monthlyDistribution.reduce((sum, item) => sum + item.weight, 0)
-  let random = Mock.Random.integer(1, totalWeight)
-
-  for (const item of monthlyDistribution) {
-    random -= item.weight
-    if (random <= 0) {
-      return item.month
-    }
-  }
-
-  return 7
-}
-
-function generateRandomHarvestDate(): string {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = getWeightedRandomMonth()
-  const day = Mock.Random.integer(1, 28)
-  const date = new Date(year, month - 1, day)
-
-  if (date > now) {
-    date.setFullYear(year - 1)
-  }
-
-  return date.toISOString().split('T')[0]
-}
+const { getAll, add, put, remove, bulkAdd } = useIndexedDB()
 
 let cachedHarvestRecords: HarvestRecord[] = []
 let cachedPlots: Plot[] = []
+let cachedPlans: PlantingPlan[] = []
+let cachedInventories: Inventory[] = []
+let cachedInventoryRecords: InventoryRecord[] = []
 
 async function preloadData() {
   try {
     cachedHarvestRecords = await getAll<HarvestRecord>('harvest_records')
     cachedPlots = await getAll<Plot>('plots')
+    cachedPlans = await getAll<PlantingPlan>('planting_plans')
+    cachedInventories = await getAll<Inventory>('inventories')
+    cachedInventoryRecords = await getAll<InventoryRecord>('inventory_records')
   } catch (e) {
     console.error('preloadData error:', e)
   }
 }
 
-function getPlotNameMap(): Map<string, string> {
-  return new Map(cachedPlots.map(p => [p.id, p.name]))
+async function refreshCaches() {
+  const [records, plans, invs, invRecs] = await Promise.all([
+    getAll<HarvestRecord>('harvest_records'),
+    getAll<PlantingPlan>('planting_plans'),
+    getAll<Inventory>('inventories'),
+    getAll<InventoryRecord>('inventory_records')
+  ])
+  cachedHarvestRecords = records
+  cachedPlans = plans
+  cachedInventories = invs
+  cachedInventoryRecords = invRecs
 }
 
-function addPlotNameToRecord(record: HarvestRecord, plotMap: Map<string, string>): HarvestRecord {
-  return {
-    ...record,
-    plotName: record.plotName || plotMap.get(record.plotId)
-  }
+function addPlotNameToRecord(record: HarvestRecord): HarvestRecord {
+  const plotMap = new Map(cachedPlots.map(p => [p.id, p.name]))
+  return { ...record, plotName: record.plotName || plotMap.get(record.plotId) }
 }
 
 function sortRecordsByDate(records: HarvestRecord[]): HarvestRecord[] {
   return [...records].sort((a, b) => new Date(b.harvestDate).getTime() - new Date(a.harvestDate).getTime())
 }
 
-async function generateMockHarvestRecords(): Promise<HarvestRecord[]> {
-  const records: HarvestRecord[] = []
-  const plots = await getAll<Plot>('plots')
-  const plans = await getAll<PlantingPlan>('planting_plans')
-  const harvestedPlans = plans.filter(p => p.status === 'harvested')
-  const count = Mock.Random.integer(20, 30)
+async function initializeMockData() {
+  cachedPlans = await getAll<PlantingPlan>('planting_plans')
+  cachedInventories = await getAll<Inventory>('inventories')
+  cachedPlots = await getAll<Plot>('plots')
+  const records = await getAll<HarvestRecord>('harvest_records')
 
-  for (let i = 0; i < count; i++) {
-    const plot = plots.length > 0 ? plots[Mock.Random.integer(0, plots.length - 1)] : null
-    const plan = harvestedPlans.length > 0 && Mock.Random.boolean()
-      ? harvestedPlans[Mock.Random.integer(0, harvestedPlans.length - 1)]
-      : null
+  if (records.length === 0 && cachedPlans.length > 0) {
+    const plansWithStatus = cachedPlans.filter(p => p.status === 'growing' || p.status === 'planting')
+    const mockRecords: HarvestRecord[] = []
 
-    const crop = plan?.crop || cropTypes[Mock.Random.integer(0, cropTypes.length - 1)]
-    const quality = qualities[Mock.Random.integer(0, 3)]
-    const harvestDate = generateRandomHarvestDate()
-    const createdAt = new Date(harvestDate).toISOString()
+    for (const plan of plansWithStatus.slice(0, 3)) {
+      const harvestYield = Mock.Random.float(plan.expectedYield * 0.2, plan.expectedYield * 0.6, 1, 2)
+      const isLast = Mock.Random.boolean()
+      const existingRecords = mockRecords.filter(r => r.planId === plan.id)
 
-    const record: HarvestRecord = {
-      id: generateId(),
-      planId: plan?.id,
-      crop,
-      plotId: plot?.id || generateId(),
-      plotName: plot?.name,
-      yield: Mock.Random.float(100, 10000, 1, 2),
-      unit: units[Mock.Random.integer(0, 3)],
-      quality,
-      harvestDate,
-      harvester: harvesters[Mock.Random.integer(0, harvesters.length - 1)],
-      remark: remarks[Mock.Random.integer(0, remarks.length - 1)],
-      createdAt
+      const grades: ('A' | 'B' | 'C')[] = ['A', 'B', 'C']
+      const prices = [3.5, 2.8, 2.0]
+      const gradeIdx = Mock.Random.integer(0, 2)
+
+      const toolUsages: ToolUsage[] = plan.materials
+        .filter(m => m.category === 'tool')
+        .map(m => ({
+          inventoryId: m.inventoryId,
+          inventoryName: m.inventoryName,
+          usageCount: Mock.Random.integer(1, 5)
+        }))
+
+      const { record } = createHarvestRecord(plan, {
+        yield: harvestYield,
+        unit: '公斤',
+        qualityGrade: grades[gradeIdx],
+        unitPrice: prices[gradeIdx],
+        harvestDate: new Date().toISOString().split('T')[0],
+        isLastHarvest: isLast,
+        toolUsages,
+        remark: '模拟采收数据'
+      }, cachedInventories, existingRecords)
+
+      mockRecords.push(record)
     }
 
-    records.push(record)
-  }
-
-  return records.sort((a, b) => new Date(b.harvestDate).getTime() - new Date(a.harvestDate).getTime())
-}
-
-async function initializeMockData() {
-  const records = await getAll<HarvestRecord>('harvest_records')
-  if (records.length === 0) {
-    const mockRecords = await generateMockHarvestRecords()
     await bulkAdd<HarvestRecord>('harvest_records', mockRecords)
     cachedHarvestRecords = mockRecords
+
+    for (const plan of plansWithStatus.slice(0, 3)) {
+      const updatedPlan = cachedPlans.find(p => p.id === plan.id)
+      if (updatedPlan && updatedPlan.harvestCount > 0) {
+        put<PlantingPlan>('planting_plans', updatedPlan).catch(console.error)
+      }
+    }
   } else {
     cachedHarvestRecords = records
   }
-  cachedPlots = await getAll<Plot>('plots')
 }
 
 function calculateStatistics(records: HarvestRecord[]): HarvestStatistics {
   const totalYield = records.reduce((sum, r) => sum + r.yield, 0)
   const totalRecords = records.length
-
   const monthlyData: { month: string; yield: number }[] = []
   const cropDistribution: { crop: string; yield: number }[] = []
   const qualityDistribution: { quality: string; count: number }[] = []
-
-  const qualityMap: Record<QualityLevel, string> = {
-    excellent: '优',
-    good: '良',
-    average: '中',
-    poor: '差'
-  }
 
   const monthYieldMap = new Map<string, number>()
   const cropYieldMap = new Map<string, number>()
@@ -172,170 +132,280 @@ function calculateStatistics(records: HarvestRecord[]): HarvestStatistics {
   records.forEach((record) => {
     const month = record.harvestDate.substring(0, 7)
     monthYieldMap.set(month, (monthYieldMap.get(month) || 0) + record.yield)
-
     cropYieldMap.set(record.crop, (cropYieldMap.get(record.crop) || 0) + record.yield)
-
-    const qualityLabel = qualityMap[record.quality]
-    qualityCountMap.set(qualityLabel, (qualityCountMap.get(qualityLabel) || 0) + 1)
+    qualityCountMap.set(record.qualityGrade, (qualityCountMap.get(record.qualityGrade) || 0) + 1)
   })
 
-  monthYieldMap.forEach((value, key) => {
-    monthlyData.push({ month: key, yield: value })
-  })
+  monthYieldMap.forEach((value, key) => monthlyData.push({ month: key, yield: value }))
   monthlyData.sort((a, b) => a.month.localeCompare(b.month))
-
-  cropYieldMap.forEach((value, key) => {
-    cropDistribution.push({ crop: key, yield: value })
-  })
+  cropYieldMap.forEach((value, key) => cropDistribution.push({ crop: key, yield: value }))
   cropDistribution.sort((a, b) => b.yield - a.yield)
+  qualityCountMap.forEach((value, key) => qualityDistribution.push({ quality: key, count: value }))
 
-  qualityCountMap.forEach((value, key) => {
-    qualityDistribution.push({ quality: key, count: value })
-  })
-
-  return {
-    totalYield,
-    totalRecords,
-    monthlyData,
-    cropDistribution,
-    qualityDistribution
-  }
+  return { totalYield, totalRecords, monthlyData, cropDistribution, qualityDistribution }
 }
 
 export function setupHarvestMock() {
+  const { checkAndInitialize } = useIndexedDB()
   checkAndInitialize(initializeMockData)
   preloadData()
 
   Mock.mock(RegExp('/api/harvest\\?.*'), 'get', function() {
-    const plotMap = getPlotNameMap()
-    const recordsWithPlotNames = cachedHarvestRecords.map(record => addPlotNameToRecord(record, plotMap))
     return {
-      code: 200,
-      message: '获取成功',
-      data: sortRecordsByDate(recordsWithPlotNames)
+      code: 200, message: '获取成功',
+      data: sortRecordsByDate(cachedHarvestRecords.map(addPlotNameToRecord))
     } as ApiResponse<HarvestRecord[]>
   })
 
   Mock.mock('/api/harvest', 'get', function() {
-    const plotMap = getPlotNameMap()
-    const recordsWithPlotNames = cachedHarvestRecords.map(record => addPlotNameToRecord(record, plotMap))
     return {
-      code: 200,
-      message: '获取成功',
-      data: sortRecordsByDate(recordsWithPlotNames)
+      code: 200, message: '获取成功',
+      data: sortRecordsByDate(cachedHarvestRecords.map(addPlotNameToRecord))
     } as ApiResponse<HarvestRecord[]>
   })
 
   Mock.mock('/api/harvest/statistics', 'get', function() {
-    const statistics = calculateStatistics(cachedHarvestRecords)
     return {
-      code: 200,
-      message: '获取成功',
-      data: statistics
+      code: 200, message: '获取成功',
+      data: calculateStatistics(cachedHarvestRecords)
     } as ApiResponse<HarvestStatistics>
+  })
+
+  Mock.mock('/api/harvest/cost-report', 'get', function() {
+    const report = generateCostReport(cachedPlans, cachedHarvestRecords)
+    return { code: 200, message: '获取成功', data: report } as ApiResponse<CostReportItem[]>
   })
 
   Mock.mock(RegExp('/api/harvest/[^/]+$'), 'get', function(options: any) {
     const id = options.url.split('/').pop()
     const record = cachedHarvestRecords.find(r => r.id === id)
-
     if (!record) {
+      return { code: 404, message: '采收记录不存在', data: null } as ApiResponse<null>
+    }
+    return { code: 200, message: '获取成功', data: addPlotNameToRecord(record) } as ApiResponse<HarvestRecord>
+  })
+
+  Mock.mock('/api/harvest/validate', 'post', function(options: any) {
+    const body = JSON.parse(options.body)
+    const plan = cachedPlans.find(p => p.id === body.planId)
+    if (!plan) {
+      return { code: 400, message: '种植计划不存在', data: [] } as ApiResponse<ValidationError[]>
+    }
+
+    if (body.editRecordId) {
+      const oldRecord = cachedHarvestRecords.find(r => r.id === body.editRecordId)
+      if (oldRecord) {
+        const { validationErrors } = previewEditDeductions(
+          oldRecord, plan, body.yield, body.isLastHarvest || false, cachedInventories, cachedHarvestRecords
+        )
+        return { code: 200, message: '校验完成', data: validationErrors } as ApiResponse<ValidationError[]>
+      }
+    }
+
+    const existingRecords = cachedHarvestRecords.filter(r => r.planId === body.planId)
+    const existingYield = existingRecords.reduce((s, r) => s + r.yield, 0)
+    const errors = validateHarvest(plan, body.yield, body.isLastHarvest || false, cachedInventories, existingYield, body.harvestDate)
+    return { code: 200, message: '校验完成', data: errors } as ApiResponse<ValidationError[]>
+  })
+
+  Mock.mock('/api/harvest', 'post', async function(options: any) {
+    const body = JSON.parse(options.body)
+    await refreshCaches()
+
+    const plan = cachedPlans.find(p => p.id === body.planId)
+    if (!plan) {
+      return { code: 400, message: '种植计划不存在', data: null } as ApiResponse<null>
+    }
+
+    const existingRecords = cachedHarvestRecords.filter(r => r.planId === body.planId)
+    const existingYield = existingRecords.reduce((s, r) => s + r.yield, 0)
+
+    const errors = validateHarvest(plan, body.yield, body.isLastHarvest || false, cachedInventories, existingYield, body.harvestDate)
+    if (errors.length > 0) {
       return {
-        code: 404,
-        message: '采收记录不存在',
-        data: null
-      } as ApiResponse<null>
+        code: 400,
+        message: errors.map(e => e.message).join('；'),
+        data: errors
+      } as ApiResponse<ValidationError[]>
     }
 
-    const plotMap = getPlotNameMap()
-    const recordWithPlotName = addPlotNameToRecord(record, plotMap)
+    const { record, inventoryUpdates, inventoryRecords, updatedPlan } = createHarvestRecord(
+      plan,
+      {
+        yield: body.yield,
+        unit: body.unit || '公斤',
+        qualityGrade: body.qualityGrade,
+        unitPrice: body.unitPrice || 0,
+        harvestDate: body.harvestDate,
+        isLastHarvest: body.isLastHarvest || false,
+        toolUsages: body.toolUsages || [],
+        remark: body.remark
+      },
+      cachedInventories,
+      existingRecords
+    )
 
-    return {
-      code: 200,
-      message: '获取成功',
-      data: recordWithPlotName
-    } as ApiResponse<HarvestRecord>
-  })
+    cachedHarvestRecords.push(record)
+    add<HarvestRecord>('harvest_records', record).catch(console.error)
 
-  Mock.mock('/api/harvest', 'post', function(options: any) {
-    const body: Omit<HarvestRecord, 'id' | 'createdAt'> = JSON.parse(options.body)
-    const plotMap = getPlotNameMap()
-
-    const newRecord: HarvestRecord = {
-      ...body,
-      id: generateId(),
-      plotName: body.plotName || plotMap.get(body.plotId),
-      createdAt: new Date().toISOString()
+    for (const update of inventoryUpdates) {
+      const idx = cachedInventories.findIndex(i => i.id === update.id)
+      if (idx !== -1) {
+        const updated = { ...cachedInventories[idx], quantity: update.quantity }
+        cachedInventories[idx] = updated
+        put<Inventory>('inventories', updated).catch(console.error)
+      }
     }
 
-    cachedHarvestRecords.push(newRecord)
-    add<HarvestRecord>('harvest_records', newRecord).catch(console.error)
-    return {
-      code: 200,
-      message: '创建成功',
-      data: newRecord
-    } as ApiResponse<HarvestRecord>
+    for (const rec of inventoryRecords) {
+      const newRec: InventoryRecord = { ...rec, id: generateId(), harvestRecordId: record.id }
+      cachedInventoryRecords.push(newRec)
+      add<InventoryRecord>('inventory_records', newRec).catch(console.error)
+    }
+
+    const planIdx = cachedPlans.findIndex(p => p.id === plan.id)
+    if (planIdx !== -1) {
+      cachedPlans[planIdx] = updatedPlan
+      put<PlantingPlan>('planting_plans', updatedPlan).catch(console.error)
+    }
+
+    return { code: 200, message: '创建成功', data: addPlotNameToRecord(record) } as ApiResponse<HarvestRecord>
   })
 
-  Mock.mock(RegExp('/api/harvest/[^/]+$'), 'put', function(options: any) {
+  Mock.mock(RegExp('/api/harvest/[^/]+$'), 'put', async function(options: any) {
     const id = options.url.split('/').pop()
-    const body: Partial<HarvestRecord> = JSON.parse(options.body)
+    const body = JSON.parse(options.body)
+    await refreshCaches()
 
-    const index = cachedHarvestRecords.findIndex(r => r.id === id)
-    if (index === -1) {
-      return {
-        code: 404,
-        message: '采收记录不存在',
-        data: null
-      } as ApiResponse<null>
+    const recordIndex = cachedHarvestRecords.findIndex(r => r.id === id)
+    if (recordIndex === -1) {
+      return { code: 404, message: '采收记录不存在', data: null } as ApiResponse<null>
     }
 
-    const updatedRecord: HarvestRecord = {
-      ...cachedHarvestRecords[index],
-      ...body,
-      id
+    const existingRecord = cachedHarvestRecords[recordIndex]
+    const plan = cachedPlans.find(p => p.id === existingRecord.planId)
+    if (!plan) {
+      return { code: 400, message: '种植计划不存在', data: null } as ApiResponse<null>
     }
 
-    cachedHarvestRecords[index] = updatedRecord
-    put<HarvestRecord>('harvest_records', updatedRecord).catch(console.error)
-    return {
-      code: 200,
-      message: '更新成功',
-      data: updatedRecord
-    } as ApiResponse<HarvestRecord>
+    const editedRecord: HarvestRecord = {
+      ...existingRecord,
+      yield: body.yield ?? existingRecord.yield,
+      unit: body.unit ?? existingRecord.unit,
+      qualityGrade: body.qualityGrade ?? existingRecord.qualityGrade,
+      unitPrice: body.unitPrice ?? existingRecord.unitPrice,
+      harvestDate: body.harvestDate ?? existingRecord.harvestDate,
+      isLastHarvest: body.isLastHarvest ?? existingRecord.isLastHarvest,
+      toolUsages: body.toolUsages ?? existingRecord.toolUsages,
+      remark: body.remark ?? existingRecord.remark
+    }
+
+    const allRecords = cachedHarvestRecords
+    const {
+      record: recalculatedRecord,
+      inventoryUpdates,
+      inventoryRecords,
+      updatedPlan
+    } = recalculateHarvest(editedRecord, plan, allRecords, cachedInventories)
+
+    cachedHarvestRecords[recordIndex] = recalculatedRecord
+    put<HarvestRecord>('harvest_records', recalculatedRecord).catch(console.error)
+
+    for (const update of inventoryUpdates) {
+      const idx = cachedInventories.findIndex(i => i.id === update.id)
+      if (idx !== -1) {
+        const updated = { ...cachedInventories[idx], quantity: update.quantity }
+        cachedInventories[idx] = updated
+        put<Inventory>('inventories', updated).catch(console.error)
+      }
+    }
+
+    const oldInvRecords = cachedInventoryRecords.filter(
+      r => r.harvestRecordId === id && r.source === 'harvest_deduction'
+    )
+    for (const oldRec of oldInvRecords) {
+      cachedInventoryRecords = cachedInventoryRecords.filter(r => r.id !== oldRec.id)
+      remove('inventory_records', oldRec.id).catch(console.error)
+    }
+
+    for (const rec of inventoryRecords) {
+      const newRec: InventoryRecord = { ...rec, id: generateId(), harvestRecordId: recalculatedRecord.id }
+      cachedInventoryRecords.push(newRec)
+      add<InventoryRecord>('inventory_records', newRec).catch(console.error)
+    }
+
+    const planIdx = cachedPlans.findIndex(p => p.id === plan.id)
+    if (planIdx !== -1) {
+      cachedPlans[planIdx] = updatedPlan
+      put<PlantingPlan>('planting_plans', updatedPlan).catch(console.error)
+    }
+
+    return { code: 200, message: '更新成功', data: addPlotNameToRecord(recalculatedRecord) } as ApiResponse<HarvestRecord>
   })
 
-  Mock.mock(RegExp('/api/harvest/[^/]+$'), 'delete', function(options: any) {
+  Mock.mock(RegExp('/api/harvest/[^/]+$'), 'delete', async function(options: any) {
     const id = options.url.split('/').pop()
+    await refreshCaches()
 
-    const index = cachedHarvestRecords.findIndex(r => r.id === id)
-    if (index === -1) {
-      return {
-        code: 404,
-        message: '采收记录不存在',
-        data: null
-      } as ApiResponse<null>
+    const recordIndex = cachedHarvestRecords.findIndex(r => r.id === id)
+    if (recordIndex === -1) {
+      return { code: 404, message: '采收记录不存在', data: null } as ApiResponse<null>
     }
 
-    cachedHarvestRecords.splice(index, 1)
+    const recordToDelete = cachedHarvestRecords[recordIndex]
+    const plan = cachedPlans.find(p => p.id === recordToDelete.planId)
+
+    if (plan) {
+      const remainingRecords = cachedHarvestRecords.filter(r => r.id !== id)
+      const { inventoryUpdates, updatedPlan } = rollbackHarvest(
+        recordToDelete, plan, cachedInventories, remainingRecords
+      )
+
+      for (const update of inventoryUpdates) {
+        const idx = cachedInventories.findIndex(i => i.id === update.id)
+        if (idx !== -1) {
+          const updated = { ...cachedInventories[idx], quantity: update.quantity }
+          cachedInventories[idx] = updated
+          put<Inventory>('inventories', updated).catch(console.error)
+        }
+      }
+
+      const planIdx = cachedPlans.findIndex(p => p.id === plan.id)
+      if (planIdx !== -1) {
+        cachedPlans[planIdx] = updatedPlan
+        put<PlantingPlan>('planting_plans', updatedPlan).catch(console.error)
+      }
+    }
+
+    const relatedInvRecords = cachedInventoryRecords.filter(
+      r => r.harvestRecordId === id && r.source === 'harvest_deduction'
+    )
+    for (const invRec of relatedInvRecords) {
+      cachedInventoryRecords = cachedInventoryRecords.filter(r => r.id !== invRec.id)
+      remove('inventory_records', invRec.id).catch(console.error)
+    }
+
+    cachedHarvestRecords.splice(recordIndex, 1)
     remove('harvest_records', id).catch(console.error)
-    return {
-      code: 200,
-      message: '删除成功',
-      data: null
-    } as ApiResponse<null>
+
+    return { code: 200, message: '删除成功', data: null } as ApiResponse<null>
   })
 
   Mock.mock(RegExp('/api/harvest/plot/[^/]+$'), 'get', function(options: any) {
     const plotId = options.url.split('/').pop()
     const records = cachedHarvestRecords.filter(r => r.plotId === plotId)
-    const plotMap = getPlotNameMap()
-    const recordsWithPlotNames = records.map(record => addPlotNameToRecord(record, plotMap))
-
     return {
-      code: 200,
-      message: '获取成功',
-      data: sortRecordsByDate(recordsWithPlotNames)
+      code: 200, message: '获取成功',
+      data: sortRecordsByDate(records.map(addPlotNameToRecord))
+    } as ApiResponse<HarvestRecord[]>
+  })
+
+  Mock.mock(RegExp('/api/harvest/plan/[^/]+$'), 'get', function(options: any) {
+    const planId = options.url.split('/').pop()
+    const records = cachedHarvestRecords.filter(r => r.planId === planId)
+    return {
+      code: 200, message: '获取成功',
+      data: sortRecordsByDate(records.map(addPlotNameToRecord))
     } as ApiResponse<HarvestRecord[]>
   })
 }

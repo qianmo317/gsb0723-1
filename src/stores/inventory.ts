@@ -1,13 +1,20 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { getItems, addItem, updateItem, getRecords, addRecord, deleteItem } from '@/api/inventory'
 import type { Inventory, InventoryRecord } from '@/types'
+import { isConsumableCategory, isToolCategory, isExpired, isExpiringSoon } from '@/types/inventory'
 
 export const useInventoryStore = defineStore('inventory', () => {
   const items = ref<Inventory[]>([])
   const records = ref<InventoryRecord[]>([])
   const loading = ref(false)
   const error = ref<string | null>(null)
+
+  const consumables = computed(() => items.value.filter(i => isConsumableCategory(i.category)))
+  const tools = computed(() => items.value.filter(i => isToolCategory(i.category)))
+  const expiredItems = computed(() => items.value.filter(i => isExpired(i)))
+  const expiringSoonItems = computed(() => items.value.filter(i => isExpiringSoon(i) && !isExpired(i)))
+  const lowStockItems = computed(() => items.value.filter(i => i.quantity <= i.warningThreshold && !isToolCategory(i.category)))
 
   async function fetchItems(): Promise<void> {
     loading.value = true
@@ -60,15 +67,15 @@ export const useInventoryStore = defineStore('inventory', () => {
     loading.value = true
     error.value = null
     try {
-      const recordData: Omit<InventoryRecord, 'id'> = {
-        ...data,
-        type: 'in'
-      }
+      const recordData: Omit<InventoryRecord, 'id'> = { ...data, type: 'in', source: 'manual' }
       const res = await addRecord(recordData)
       records.value.push(res)
       const itemIndex = items.value.findIndex(item => item.id === data.inventoryId)
       if (itemIndex !== -1) {
-        items.value[itemIndex].quantity += data.quantity
+        const item = items.value[itemIndex]
+        if (!isToolCategory(item.category)) {
+          items.value[itemIndex] = { ...item, quantity: item.quantity + data.quantity }
+        }
       }
       return res
     } catch (err: any) {
@@ -83,15 +90,19 @@ export const useInventoryStore = defineStore('inventory', () => {
     loading.value = true
     error.value = null
     try {
-      const recordData: Omit<InventoryRecord, 'id'> = {
-        ...data,
-        type: 'out'
+      const item = items.value.find(i => i.id === data.inventoryId)
+      if (item && !isToolCategory(item.category) && data.quantity > item.quantity) {
+        throw new Error('出库数量不能大于库存数量')
       }
+      const recordData: Omit<InventoryRecord, 'id'> = { ...data, type: 'out', source: 'manual' }
       const res = await addRecord(recordData)
       records.value.push(res)
-      const itemIndex = items.value.findIndex(item => item.id === data.inventoryId)
+      const itemIndex = items.value.findIndex(i => i.id === data.inventoryId)
       if (itemIndex !== -1) {
-        items.value[itemIndex].quantity -= data.quantity
+        const inv = items.value[itemIndex]
+        if (!isToolCategory(inv.category)) {
+          items.value[itemIndex] = { ...inv, quantity: Math.max(0, inv.quantity - data.quantity) }
+        }
       }
       return res
     } catch (err: any) {
@@ -99,6 +110,20 @@ export const useInventoryStore = defineStore('inventory', () => {
       throw err
     } finally {
       loading.value = false
+    }
+  }
+
+  async function registerToolUsage(data: {
+    inventoryId: string
+    inventoryName?: string
+    operator: string
+    date: string
+    usageCount: number
+    remark?: string
+  }): Promise<void> {
+    const item = items.value.find(i => i.id === data.inventoryId)
+    if (!item || !isToolCategory(item.category)) {
+      throw new Error('只能登记农具使用次数')
     }
   }
 
@@ -130,17 +155,33 @@ export const useInventoryStore = defineStore('inventory', () => {
     }
   }
 
+  function getItemById(id: string): Inventory | undefined {
+    return items.value.find(i => i.id === id)
+  }
+
+  function getItemsByCategory(category: Inventory['category']): Inventory[] {
+    return items.value.filter(i => i.category === category)
+  }
+
   return {
     items,
     records,
     loading,
     error,
+    consumables,
+    tools,
+    expiredItems,
+    expiringSoonItems,
+    lowStockItems,
     fetchItems,
     addItem: addItemAction,
     updateItem: updateItemAction,
     deleteItem: deleteItemAction,
     stockIn,
     stockOut,
-    fetchRecords
+    registerToolUsage,
+    fetchRecords,
+    getItemById,
+    getItemsByCategory
   }
 })

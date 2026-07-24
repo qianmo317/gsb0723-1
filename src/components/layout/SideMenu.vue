@@ -10,7 +10,8 @@ const menuItems = [
   { path: '/plots', title: '地块管理', icon: '🗺️' },
   { path: '/planting', title: '种植计划', icon: '🌱' },
   { path: '/inventory', title: '农资库存', icon: '📦' },
-  { path: '/harvest', title: '采收记录', icon: '🌾' }
+  { path: '/harvest', title: '采收记录', icon: '🌾' },
+  { path: '/cost-report', title: '成本报表', icon: '📊' }
 ]
 
 const activeKey = computed(() => route.path)

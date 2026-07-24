@@ -1,4 +1,15 @@
-export type PlantingStatus = 'planned' | 'planting' | 'growing' | 'harvested'
+import type { ConsumableCategory, InventoryCategory } from './inventory'
+
+export type PlantingStatus = 'planned' | 'planting' | 'growing' | 'harvesting' | 'harvested'
+
+export interface PlanMaterial {
+  inventoryId: string
+  inventoryName: string
+  category: ConsumableCategory | 'tool'
+  expectedQuantity: number
+  actualUsedQuantity: number
+  unit: string
+}
 
 export interface PlantingPlan {
   id: string
@@ -11,7 +22,11 @@ export interface PlantingPlan {
   actualHarvestDate?: string
   status: PlantingStatus
   expectedYield: number
-  actualYield?: number
+  actualYield: number
+  materials: PlanMaterial[]
+  harvestCount: number
+  isFullyHarvested: boolean
+  isOverProducing: boolean
   remark?: string
   createdAt: string
 }
@@ -20,6 +35,7 @@ export const plantingStatusMap: Record<PlantingStatus, { label: string; color: s
   planned: { label: '待播种', color: '#9E9E9E' },
   planting: { label: '播种中', color: '#4FC3F7' },
   growing: { label: '生长中', color: '#2E7D32' },
+  harvesting: { label: '采收中', color: '#FF9800' },
   harvested: { label: '已收获', color: '#F9A825' }
 }
 

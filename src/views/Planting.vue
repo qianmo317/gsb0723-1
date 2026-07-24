@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed, h } from 'vue'
-import type { PlantingPlan, PlantingStatus } from '@/types'
+import type { PlantingPlan, PlantingStatus, PlanMaterialItem, Inventory } from '@/types'
 import { plantingStatusMap, cropTypes } from '@/types/planting'
+import { inventoryCategoryMap } from '@/types/inventory'
 import { usePlantingStore } from '@/stores/planting'
 import { usePlotsStore } from '@/stores/plots'
+import { useInventoryStore } from '@/stores/inventory'
 import { getGrowthProgress, formatDate } from '@/utils/format'
 import {
   Button,
@@ -32,6 +34,7 @@ import {
 
 const plantingStore = usePlantingStore()
 const plotsStore = usePlotsStore()
+const inventoryStore = useInventoryStore()
 
 const visible = ref(false)
 const statusVisible = ref(false)
@@ -39,6 +42,12 @@ const editingPlan = ref<PlantingPlan | null>(null)
 const currentStatusPlan = ref<PlantingPlan | null>(null)
 const activeTab = ref<PlantingStatus | 'all'>('all')
 const newStatus = ref<PlantingStatus>('planned')
+
+interface MaterialForm {
+  inventoryId: string
+  plannedQty: number
+  plannedUses: number
+}
 
 const formData = reactive({
   plotId: '',
@@ -48,10 +57,37 @@ const formData = reactive({
   expectedHarvestDate: '',
   status: 'planned' as PlantingStatus,
   expectedYield: 0,
-  remark: ''
+  remark: '',
+  materials: [] as MaterialForm[]
 })
 
 const formRef = ref()
+
+// 库存物资下拉：区分可消耗品（种子/化肥/农药）与农具
+const inventoryOptions = computed(() =>
+  inventoryStore.items.map(inv => ({
+    value: inv.id,
+    label: `${inventoryCategoryMap[inv.category].icon} ${inv.name}（${inv.category === 'tool' ? '农具' : `库存 ${inv.quantity}${inv.unit}`}）`,
+    category: inv.category
+  }))
+)
+
+function inventoryOf(id: string): Inventory | undefined {
+  return inventoryStore.items.find(i => i.id === id)
+}
+
+// 是否为农具（只登记使用次数，不扣减数量）
+function isTool(id: string): boolean {
+  return inventoryOf(id)?.category === 'tool'
+}
+
+function addMaterial() {
+  formData.materials.push({ inventoryId: '', plannedQty: 0, plannedUses: 0 })
+}
+
+function removeMaterial(index: number) {
+  formData.materials.splice(index, 1)
+}
 
 const statusOptions = [
   { value: 'all', label: '全部' },
@@ -85,7 +121,8 @@ function handleAdd() {
     expectedHarvestDate: '',
     status: 'planned',
     expectedYield: 0,
-    remark: ''
+    remark: '',
+    materials: []
   })
   visible.value = true
 }
@@ -100,7 +137,12 @@ function handleEdit(plan: PlantingPlan) {
     expectedHarvestDate: plan.expectedHarvestDate,
     status: plan.status,
     expectedYield: plan.expectedYield,
-    remark: plan.remark || ''
+    remark: plan.remark || '',
+    materials: (plan.materials ?? []).map(m => ({
+      inventoryId: m.inventoryId,
+      plannedQty: m.plannedQty,
+      plannedUses: m.plannedUses ?? 0
+    }))
   })
   visible.value = true
 }
@@ -136,10 +178,32 @@ async function handleDelete(id: string) {
 async function handleSubmit() {
   try {
     await formRef.value?.validate()
+    const invalid = formData.materials.find(m => !m.inventoryId)
+    if (invalid) {
+      Message.error('请为每条农资用量选择物资')
+      return
+    }
     const plot = plotsStore.plots.find(p => p.id === formData.plotId)
+    // 组装农资用量清单：农具只记 plannedUses，消耗品记 plannedQty；编辑时保留已扣量账本
+    const prevMaterials = editingPlan.value?.materials ?? []
+    const materials: PlanMaterialItem[] = formData.materials.map(m => {
+      const inv = inventoryOf(m.inventoryId)
+      const tool = inv?.category === 'tool'
+      const prev = prevMaterials.find(p => p.inventoryId === m.inventoryId)
+      return {
+        inventoryId: m.inventoryId,
+        inventoryName: inv?.name,
+        category: inv?.category ?? 'other',
+        plannedQty: tool ? 0 : m.plannedQty,
+        deductedQty: prev?.deductedQty ?? 0,
+        plannedUses: tool ? m.plannedUses : undefined
+      }
+    })
+    const { materials: _omit, ...rest } = formData
     const data = {
-      ...formData,
-      plotName: plot?.name
+      ...rest,
+      plotName: plot?.name,
+      materials
     }
     if (editingPlan.value) {
       await plantingStore.updatePlan(editingPlan.value.id, data)
@@ -162,7 +226,7 @@ function getPlotName(plotId: string): string {
 }
 
 onMounted(async () => {
-  await Promise.all([plotsStore.fetchPlots(), plantingStore.fetchPlans()])
+  await Promise.all([plotsStore.fetchPlots(), plantingStore.fetchPlans(), inventoryStore.fetchItems()])
 })
 </script>
 
@@ -333,6 +397,59 @@ onMounted(async () => {
         <Form.Item label="备注" field="remark">
           <Textarea v-model="formData.remark" :rows="3" placeholder="请输入备注" />
         </Form.Item>
+
+        <Form.Item label="本季农资用量清单">
+          <div class="materials-editor">
+            <div v-if="formData.materials.length === 0" class="materials-empty">
+              暂无农资，点击下方添加。采收时消耗品按实际产量比例自动扣减，农具仅登记使用次数。
+            </div>
+            <div v-for="(m, index) in formData.materials" :key="index" class="material-row">
+              <Select
+                v-model="m.inventoryId"
+                placeholder="选择农资"
+                style="flex: 2"
+                allow-search
+              >
+                <Select.Option
+                  v-for="opt in inventoryOptions"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </Select.Option>
+              </Select>
+              <InputNumber
+                v-if="isTool(m.inventoryId)"
+                v-model="m.plannedUses"
+                :min="0"
+                :precision="0"
+                placeholder="使用次数"
+                style="flex: 1"
+              >
+                <template #suffix>次</template>
+              </InputNumber>
+              <InputNumber
+                v-else
+                v-model="m.plannedQty"
+                :min="0"
+                placeholder="计划用量"
+                style="flex: 1"
+              >
+                <template #suffix>{{ inventoryOf(m.inventoryId)?.unit || '' }}</template>
+              </InputNumber>
+              <Tag v-if="m.inventoryId" size="small" :color="isTool(m.inventoryId) ? '#8D6E63' : '#2E7D32'">
+                {{ isTool(m.inventoryId) ? '农具·记次数' : '消耗品·按比例扣' }}
+              </Tag>
+              <Button size="mini" type="text" status="danger" @click="removeMaterial(index)">
+                <template #icon><IconDelete /></template>
+              </Button>
+            </div>
+            <Button size="small" type="dashed" long @click="addMaterial">
+              <template #icon><IconPlus /></template>
+              添加农资
+            </Button>
+          </div>
+        </Form.Item>
       </Form>
     </Modal>
 
@@ -459,5 +576,22 @@ export default { name: 'PlantingView' }
   border-top: 1px solid @border-color;
   display: flex;
   justify-content: center;
+}
+
+.materials-editor {
+  width: 100%;
+}
+
+.materials-empty {
+  font-size: 12px;
+  color: @text-secondary;
+  padding: 8px 0;
+}
+
+.material-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
 }
 </style>

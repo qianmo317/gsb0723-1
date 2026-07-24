@@ -51,6 +51,19 @@ const remarks = [
 let cachedPlans: PlantingPlan[] = []
 let cachedPlots: Plot[] = []
 
+// —— 供采收事务端点跨模块访问「权威计划缓存」的操作 ——
+export function getPlanCache(): PlantingPlan[] {
+  return cachedPlans
+}
+
+// 用同 id 的新对象替换缓存中的计划（用于更新累计已扣量/状态与回滚还原）
+export function setPlanInCache(plan: PlantingPlan): void {
+  const idx = cachedPlans.findIndex(p => p.id === plan.id)
+  if (idx !== -1) {
+    cachedPlans[idx] = plan
+  }
+}
+
 function getPlotNameMap(): Map<string, string> {
   return new Map(cachedPlots.map(p => [p.id, p.name]))
 }
@@ -65,11 +78,19 @@ function addPlotNameToPlan(plan: PlantingPlan): PlantingPlan {
 
 async function preloadData() {
   try {
-    cachedPlans = await getAll<PlantingPlan>('planting_plans')
+    cachedPlans = normalizePlans(await getAll<PlantingPlan>('planting_plans'))
     cachedPlots = await getAll<Plot>('plots')
   } catch (e) {
     console.error('preloadData error:', e)
   }
+}
+
+// 老数据惰性归一：补齐 materials 与每项 deductedQty
+function normalizePlans(plans: PlantingPlan[]): PlantingPlan[] {
+  return plans.map(p => ({
+    ...p,
+    materials: (p.materials ?? []).map(m => ({ ...m, deductedQty: m.deductedQty ?? 0 }))
+  }))
 }
 
 function getRandomPlotId(): string {
@@ -127,7 +148,7 @@ async function initializeMockData() {
     await bulkAdd<PlantingPlan>('planting_plans', mockPlans)
     cachedPlans = mockPlans
   } else {
-    cachedPlans = plans
+    cachedPlans = normalizePlans(plans)
   }
 }
 

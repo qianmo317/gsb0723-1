@@ -1,9 +1,268 @@
 import Mock from 'mockjs'
-import type { HarvestRecord, HarvestStatistics, Plot, PlantingPlan, ApiResponse } from '@/types'
+import type { HarvestRecord, HarvestStatistics, Plot, PlantingPlan, Inventory, InventoryRecord, HarvestDeduction, ApiResponse } from '@/types'
 import { useIndexedDB } from '@/composables/useIndexedDB'
+import type { TxOp } from '@/composables/useIndexedDB'
 import { generateId } from '@/utils/generateId'
+import { computeHarvest } from '@/services/harvestFlow'
+import type { HarvestValidation } from '@/services/harvestFlow'
+import {
+  getInventoryCache,
+  getInventoryRecordCache,
+  setInventoryInCache,
+  addInventoryRecordToCache,
+  removeInventoryRecordFromCache
+} from './inventory'
+import { getPlanCache, setPlanInCache } from './planting'
 
-const { getAll, add, put, remove, get, checkAndInitialize, bulkAdd, getByIndex } = useIndexedDB()
+const { getAll, add, put, remove, get, checkAndInitialize, bulkAdd, getByIndex, runTransaction } = useIndexedDB()
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+// 确认采收的输入（来自 store/UI，不含 id/派生字段）
+interface HarvestBase {
+  planId?: string
+  crop: string
+  plotId: string
+  plotName?: string
+  yield: number
+  unit: string
+  quality: QualityLevel
+  harvestDate: string
+  harvester: string
+  remark?: string
+  isFinal?: boolean
+}
+
+// 回滚一条采收记录对库存/出库记录/计划的联动（幂等）；返回持久化 ops 与内存还原闭包
+function rollbackRecordInCache(rec: HarvestRecord): { ops: TxOp[]; restore: () => void } {
+  const ops: TxOp[] = []
+  const restores: (() => void)[] = []
+  const invCache = getInventoryCache()
+  const recCache = getInventoryRecordCache()
+
+  for (const d of rec.deductions ?? []) {
+    const inv = invCache.find(i => i.id === d.inventoryId)
+    if (inv) {
+      const prev = { ...inv }
+      const updated: Inventory = { ...inv, quantity: round2(inv.quantity + d.qty) }
+      setInventoryInCache(updated)
+      ops.push({ store: 'inventories', action: 'put', value: updated })
+      restores.push(() => setInventoryInCache(prev))
+    }
+    const existing = recCache.find(r => r.id === d.inventoryRecordId)
+    if (existing) {
+      const backup = { ...existing }
+      removeInventoryRecordFromCache(d.inventoryRecordId)
+      ops.push({ store: 'inventory_records', action: 'delete', key: d.inventoryRecordId })
+      restores.push(() => addInventoryRecordToCache(backup))
+    }
+  }
+
+  if (rec.planId) {
+    const plan = getPlanCache().find(p => p.id === rec.planId)
+    if (plan) {
+      const prev: PlantingPlan = { ...plan, materials: plan.materials?.map(m => ({ ...m })) }
+      const dedMap = new Map((rec.deductions ?? []).map(d => [d.inventoryId, d.qty]))
+      const newMaterials = (plan.materials ?? []).map(m => {
+        const qty = dedMap.get(m.inventoryId)
+        if (qty && m.category !== 'tool') {
+          return { ...m, deductedQty: Math.max(round2((m.deductedQty ?? 0) - qty), 0) }
+        }
+        return { ...m }
+      })
+      const updated: PlantingPlan = {
+        ...plan,
+        materials: newMaterials,
+        status: rec.planStatusBefore ?? plan.status,
+        materialsSettled: rec.isFinal ? false : plan.materialsSettled
+      }
+      setPlanInCache(updated)
+      ops.push({ store: 'planting_plans', action: 'put', value: updated })
+      restores.push(() => setPlanInCache(prev))
+    }
+  }
+
+  return { ops, restore: () => restores.forEach(r => r()) }
+}
+
+// 应用一次采收的扣减：扣库存、写 out 记录、更新计划累计已扣与收尾状态
+function applyConfirmInCache(
+  base: HarvestBase,
+  plan: PlantingPlan | undefined,
+  validation: HarvestValidation,
+  harvestId: string
+): { ops: TxOp[]; restore: () => void; deductions: HarvestDeduction[] } {
+  const ops: TxOp[] = []
+  const restores: (() => void)[] = []
+  const invCache = getInventoryCache()
+  const deductions: HarvestDeduction[] = []
+
+  for (const item of validation.items) {
+    if (item.thisDeduct <= 0) continue
+    const inv = invCache.find(i => i.id === item.inventoryId)
+    if (!inv) continue
+
+    const prev = { ...inv }
+    const updated: Inventory = { ...inv, quantity: round2(inv.quantity - item.thisDeduct) }
+    setInventoryInCache(updated)
+    ops.push({ store: 'inventories', action: 'put', value: updated })
+    restores.push(() => setInventoryInCache(prev))
+
+    const recId = generateId()
+    const invRecord: InventoryRecord = {
+      id: recId,
+      inventoryId: inv.id,
+      inventoryName: inv.name,
+      type: 'out',
+      quantity: item.thisDeduct,
+      operator: base.harvester,
+      date: base.harvestDate,
+      remark: `采收自动扣减`,
+      harvestId,
+      source: 'harvest'
+    }
+    addInventoryRecordToCache(invRecord)
+    ops.push({ store: 'inventory_records', action: 'add', value: invRecord })
+    restores.push(() => removeInventoryRecordFromCache(recId))
+
+    deductions.push({
+      inventoryId: inv.id,
+      inventoryName: inv.name,
+      category: item.category,
+      qty: item.thisDeduct,
+      inventoryRecordId: recId
+    })
+  }
+
+  if (plan) {
+    const prev: PlantingPlan = { ...plan, materials: plan.materials?.map(m => ({ ...m })) }
+    const dedMap = new Map(deductions.map(d => [d.inventoryId, d.qty]))
+    const newMaterials = (plan.materials ?? []).map(m => {
+      const qty = dedMap.get(m.inventoryId)
+      if (qty && m.category !== 'tool') {
+        return { ...m, deductedQty: round2((m.deductedQty ?? 0) + qty) }
+      }
+      return { ...m }
+    })
+    const updated: PlantingPlan = {
+      ...plan,
+      materials: newMaterials,
+      status: base.isFinal ? 'harvested' : plan.status,
+      materialsSettled: base.isFinal ? true : plan.materialsSettled
+    }
+    setPlanInCache(updated)
+    ops.push({ store: 'planting_plans', action: 'put', value: updated })
+    restores.push(() => setPlanInCache(prev))
+  }
+
+  return { ops, restore: () => restores.forEach(r => r()), deductions }
+}
+
+// 单事务持久化：等待 runTransaction 真正落盘完成后再返回；失败则回滚内存缓存并返回失败响应
+async function persistHarvestTx(ops: TxOp[], rollbackCache: () => void, data: any, message: string): Promise<ApiResponse<any>> {
+  const stores = Array.from(new Set(ops.map(o => o.store)))
+  try {
+    await runTransaction(stores, ops)
+    return { code: 200, message, data } as ApiResponse<any>
+  } catch (err) {
+    console.error('采收事务持久化失败，回滚内存缓存:', err)
+    rollbackCache()
+    return {
+      code: 500,
+      message: '采收数据落盘失败，操作已回滚，请重试',
+      data: { ok: false, failures: [] }
+    } as ApiResponse<any>
+  }
+}
+
+// 采收确认核心：整笔校验 → 通过则同步提交扣减 → 单事务落盘（等待完成）。
+// 编辑场景可传入 existingId/preOps/preRestore（先回滚旧联动的 ops 与内存还原闭包）。
+async function runConfirm(
+  base: HarvestBase,
+  existingId: string | undefined,
+  existingCreatedAt: string | undefined,
+  preOps: TxOp[],
+  preRestore: () => void,
+  message: string
+): Promise<ApiResponse<any>> {
+  const plan = base.planId ? getPlanCache().find(p => p.id === base.planId) : undefined
+  const materials = plan?.materials ?? []
+
+  const validation = computeHarvest({
+    materials,
+    inventories: getInventoryCache(),
+    thisYield: base.yield,
+    expectedYield: plan?.expectedYield ?? 0,
+    harvestDate: base.harvestDate,
+    isFinal: !!base.isFinal
+  })
+
+  // 整笔校验不过：撤销可能已做的回滚（编辑场景），缓存零净改动，直接返回失败
+  if (!validation.ok) {
+    preRestore()
+    return {
+      code: 200,
+      message: '库存不足或农资已过期，无法确认采收',
+      data: { ok: false, failures: validation.failures }
+    } as ApiResponse<any>
+  }
+
+  const harvestId = existingId ?? generateId()
+  const apply = applyConfirmInCache(base, plan, validation, harvestId)
+
+  const plotMap = getPlotNameMap()
+  const record: HarvestRecord = {
+    planId: base.planId,
+    crop: base.crop,
+    plotId: base.plotId,
+    plotName: base.plotName || plotMap.get(base.plotId),
+    yield: base.yield,
+    unit: base.unit,
+    quality: base.quality,
+    harvestDate: base.harvestDate,
+    harvester: base.harvester,
+    remark: base.remark,
+    id: harvestId,
+    createdAt: existingCreatedAt ?? new Date().toISOString(),
+    isFinal: !!base.isFinal,
+    ratio: validation.ratio,
+    costOverrun: validation.costOverrun,
+    deductions: apply.deductions,
+    toolUses: validation.toolUses.map(t => ({ inventoryId: t.inventoryId, uses: t.uses })),
+    planStatusBefore: plan?.status
+  }
+
+  // 同步提交采收记录到缓存
+  const hrIndex = cachedHarvestRecords.findIndex(r => r.id === harvestId)
+  const hrPrev = hrIndex !== -1 ? cachedHarvestRecords[hrIndex] : null
+  if (hrIndex !== -1) {
+    cachedHarvestRecords[hrIndex] = record
+  } else {
+    cachedHarvestRecords.push(record)
+  }
+
+  const ops: TxOp[] = [
+    ...preOps,
+    ...apply.ops,
+    { store: 'harvest_records', action: existingId ? 'put' : 'add', value: record }
+  ]
+
+  const rollbackCache = () => {
+    apply.restore()
+    preRestore()
+    if (hrPrev) {
+      const i = cachedHarvestRecords.findIndex(r => r.id === harvestId)
+      if (i !== -1) cachedHarvestRecords[i] = hrPrev
+    } else {
+      const i = cachedHarvestRecords.findIndex(r => r.id === harvestId)
+      if (i !== -1) cachedHarvestRecords.splice(i, 1)
+    }
+  }
+
+  return persistHarvestTx(ops, rollbackCache, { ok: true, record }, message)
+}
 
 type QualityLevel = 'excellent' | 'good' | 'average' | 'poor'
 
@@ -257,73 +516,71 @@ export function setupHarvestMock() {
     } as ApiResponse<HarvestRecord>
   })
 
-  Mock.mock('/api/harvest', 'post', function(options: any) {
-    const body: Omit<HarvestRecord, 'id' | 'createdAt'> = JSON.parse(options.body)
-    const plotMap = getPlotNameMap()
-
-    const newRecord: HarvestRecord = {
-      ...body,
-      id: generateId(),
-      plotName: body.plotName || plotMap.get(body.plotId),
-      createdAt: new Date().toISOString()
-    }
-
-    cachedHarvestRecords.push(newRecord)
-    add<HarvestRecord>('harvest_records', newRecord).catch(console.error)
-    return {
-      code: 200,
-      message: '创建成功',
-      data: newRecord
-    } as ApiResponse<HarvestRecord>
+  Mock.mock('/api/harvest/confirm', 'post', function(options: any) {
+    const base: HarvestBase = JSON.parse(options.body)
+    return runConfirm(base, undefined, undefined, [], () => {}, '采收确认成功')
   })
 
+  // 旧的无联动扣减入口 POST /api/harvest 已移除：新增采收统一走 /api/harvest/confirm，
+  // 以保证农资按比例自动扣减、库存/过期校验与计划联动不被绕过。
+  Mock.mock('/api/harvest', 'post', function() {
+    return {
+      code: 410,
+      message: '该接口已停用，请使用 POST /api/harvest/confirm 确认采收',
+      data: null
+    } as ApiResponse<null>
+  })
+
+  // 编辑：先回滚旧联动 → 用新数据重跑确认（含整笔校验）→ 单事务提交
   Mock.mock(RegExp('/api/harvest/[^/]+$'), 'put', function(options: any) {
     const id = options.url.split('/').pop()
-    const body: Partial<HarvestRecord> = JSON.parse(options.body)
+    const body: Partial<HarvestRecord> & { isFinal?: boolean } = JSON.parse(options.body)
 
-    const index = cachedHarvestRecords.findIndex(r => r.id === id)
-    if (index === -1) {
-      return {
-        code: 404,
-        message: '采收记录不存在',
-        data: null
-      } as ApiResponse<null>
+    const existing = cachedHarvestRecords.find(r => r.id === id)
+    if (!existing) {
+      return { code: 404, message: '采收记录不存在', data: null } as ApiResponse<null>
     }
 
-    const updatedRecord: HarvestRecord = {
-      ...cachedHarvestRecords[index],
-      ...body,
-      id
+    const { ops: preOps, restore: preRestore } = rollbackRecordInCache(existing)
+
+    const base: HarvestBase = {
+      planId: body.planId ?? existing.planId,
+      crop: body.crop ?? existing.crop,
+      plotId: body.plotId ?? existing.plotId,
+      plotName: body.plotName ?? existing.plotName,
+      yield: body.yield ?? existing.yield,
+      unit: body.unit ?? existing.unit,
+      quality: body.quality ?? existing.quality,
+      harvestDate: body.harvestDate ?? existing.harvestDate,
+      harvester: body.harvester ?? existing.harvester,
+      remark: body.remark ?? existing.remark,
+      isFinal: body.isFinal ?? existing.isFinal
     }
 
-    cachedHarvestRecords[index] = updatedRecord
-    put<HarvestRecord>('harvest_records', updatedRecord).catch(console.error)
-    return {
-      code: 200,
-      message: '更新成功',
-      data: updatedRecord
-    } as ApiResponse<HarvestRecord>
+    return runConfirm(base, id, existing.createdAt, preOps, preRestore, '更新成功')
   })
 
+  // 删除：先回滚该记录造成的库存/出库/计划联动，再连同采收记录一起单事务落盘
   Mock.mock(RegExp('/api/harvest/[^/]+$'), 'delete', function(options: any) {
     const id = options.url.split('/').pop()
 
     const index = cachedHarvestRecords.findIndex(r => r.id === id)
     if (index === -1) {
-      return {
-        code: 404,
-        message: '采收记录不存在',
-        data: null
-      } as ApiResponse<null>
+      return { code: 404, message: '采收记录不存在', data: null } as ApiResponse<null>
     }
 
+    const existing = cachedHarvestRecords[index]
+    const { ops: preOps, restore: preRestore } = rollbackRecordInCache(existing)
+
     cachedHarvestRecords.splice(index, 1)
-    remove('harvest_records', id).catch(console.error)
-    return {
-      code: 200,
-      message: '删除成功',
-      data: null
-    } as ApiResponse<null>
+
+    const ops: TxOp[] = [...preOps, { store: 'harvest_records', action: 'delete', key: id }]
+    const rollbackCache = () => {
+      preRestore()
+      cachedHarvestRecords.splice(index, 0, existing)
+    }
+
+    return persistHarvestTx(ops, rollbackCache, null, '删除成功')
   })
 
   Mock.mock(RegExp('/api/harvest/plot/[^/]+$'), 'get', function(options: any) {

@@ -9,6 +9,11 @@ interface StoreConfig {
   indexes?: { name: string; keyPath: string; unique?: boolean }[]
 }
 
+// 多 store 单事务写操作
+export type TxOp =
+  | { store: string; action: 'put' | 'add'; value: any }
+  | { store: string; action: 'delete'; key: string }
+
 const STORES: StoreConfig[] = [
   {
     name: 'users',
@@ -231,6 +236,32 @@ export function useIndexedDB() {
     })
   }
 
+  // 多 store 单事务原子写：全部成功才提交，任一失败整体回滚（不落盘）
+  function runTransaction(storeNames: string[], ops: TxOp[]): Promise<void> {
+    return new Promise(async (resolve, reject) => {
+      try {
+        const db = await openDB()
+        const transaction = db.transaction(storeNames, 'readwrite')
+        transaction.oncomplete = () => resolve()
+        transaction.onerror = () => reject(transaction.error)
+        transaction.onabort = () => reject(transaction.error)
+
+        for (const op of ops) {
+          const store = transaction.objectStore(op.store)
+          if (op.action === 'delete') {
+            store.delete(op.key)
+          } else if (op.action === 'add') {
+            store.add(op.value)
+          } else {
+            store.put(op.value)
+          }
+        }
+      } catch (e) {
+        reject(e)
+      }
+    })
+  }
+
   return {
     isReady,
     isInitialized,
@@ -243,6 +274,7 @@ export function useIndexedDB() {
     remove,
     getByIndex,
     bulkAdd,
-    checkAndInitialize
+    checkAndInitialize,
+    runTransaction
   }
 }

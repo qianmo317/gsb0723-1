@@ -23,6 +23,8 @@ export interface InventoryRecord {
   operator: string
   date: string
   remark?: string
+  harvestId?: string              // 由采收产生时记录来源采收 id，回滚可批量定位/删除
+  source?: 'manual' | 'harvest'   // 默认 manual
 }
 
 export const inventoryCategoryMap: Record<InventoryCategory, { label: string; color: string; icon: string }> = {

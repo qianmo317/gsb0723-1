@@ -1,8 +1,24 @@
+import type { InventoryCategory } from './inventory'
+
 export type QualityLevel = 'excellent' | 'good' | 'average' | 'poor'
+
+export interface InventoryDeduction {
+  inventoryId: string
+  inventoryName?: string
+  category: InventoryCategory
+  quantity: number
+  unit: string
+}
+
+export interface EquipmentUsage {
+  inventoryId: string
+  inventoryName?: string
+  usageCount: number
+}
 
 export interface HarvestRecord {
   id: string
-  planId?: string
+  planId: string
   crop: string
   plotId: string
   plotName?: string
@@ -11,6 +27,10 @@ export interface HarvestRecord {
   quality: QualityLevel
   harvestDate: string
   harvester: string
+  isFinal: boolean
+  deductions: InventoryDeduction[]
+  equipmentUsage: EquipmentUsage[]
+  costOverrun: boolean
   remark?: string
   createdAt: string
 }
@@ -25,6 +45,7 @@ export const qualityMap: Record<QualityLevel, { label: string; color: string }> 
 export interface HarvestStatistics {
   totalYield: number
   totalRecords: number
+  costOverrunCount: number
   monthlyData: { month: string; yield: number }[]
   cropDistribution: { crop: string; yield: number }[]
   qualityDistribution: { quality: string; count: number }[]

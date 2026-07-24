@@ -5,7 +5,7 @@ import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement
 import { Line, Bar, Pie } from 'vue-chartjs'
 import { usePlotsStore, usePlantingStore, useInventoryStore, useHarvestStore } from '@/stores'
 import type { Plot, PlantingPlan, Inventory, InventoryCategory } from '@/types'
-import { inventoryCategoryMap } from '@/types'
+import { inventoryCategoryMap, isEquipment } from '@/types'
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, BarElement, ArcElement, Title, Tooltip, Legend, Filler)
 
@@ -24,6 +24,8 @@ async function fetchAllData() {
     plotsStore.fetchPlots(),
     plantingStore.fetchPlans(),
     inventoryStore.fetchItems(),
+    inventoryStore.fetchRecords(),
+    harvestStore.fetchRecords(),
     harvestStore.fetchStatistics()
   ])
 }
@@ -38,12 +40,20 @@ const totalArea = computed(() => {
 })
 
 const inventoryWarningCount = computed(() => {
-  return inventoryStore.items.filter((item: Inventory) => item.quantity < item.warningThreshold).length
+  return inventoryStore.items.filter((item: Inventory) => !isEquipment(item.category) && item.quantity < item.warningThreshold).length
 })
+
+const expiredCount = computed(() => inventoryStore.expiredItems.length)
 
 const totalHarvest = computed(() => {
   return harvestStore.statistics?.totalYield.toFixed(1) || '0'
 })
+
+const costOverrunCount = computed(() => harvestStore.statistics?.costOverrunCount || 0)
+
+const activePlansCount = computed(() =>
+  plantingStore.plans.filter(p => p.status === 'growing' || p.status === 'planting').length
+)
 
 const lineChartData = computed(() => {
   const monthlyData = harvestStore.statistics?.monthlyData || []
@@ -91,7 +101,9 @@ const barChartData = computed(() => {
 const pieChartData = computed(() => {
   const categoryMap = new Map<InventoryCategory, number>()
   inventoryStore.items.forEach((item: Inventory) => {
-    categoryMap.set(item.category, (categoryMap.get(item.category) || 0) + item.quantity)
+    if (!isEquipment(item.category)) {
+      categoryMap.set(item.category, (categoryMap.get(item.category) || 0) + item.quantity)
+    }
   })
   const categories = Array.from(categoryMap.entries())
   return {
@@ -146,7 +158,7 @@ const pieOptions = {
     ...chartOptions.plugins,
     title: {
       display: true,
-      text: '农资库存占比'
+      text: '农资库存占比（不含农具）'
     }
   }
 }
@@ -169,7 +181,7 @@ function navigateTo(path: string) {
       <div class="stat-card" v-for="(stat, index) in [
         { icon: '📍', label: '地块总数', value: totalPlots + ' 块', color: '#2E7D32' },
         { icon: '📐', label: '总种植面积', value: totalArea + ' 亩', color: '#4CAF50' },
-        { icon: '⚠️', label: '库存预警', value: inventoryWarningCount + ' 项', color: '#F9A825' },
+        { icon: '🌱', label: '进行中计划', value: activePlansCount + ' 个', color: '#4FC3F7' },
         { icon: '🌾', label: '采收总量', value: totalHarvest + ' 公斤', color: '#8D6E63' }
       ]" :key="index" :style="{ '--card-color': stat.color }">
         <div class="stat-icon">{{ stat.icon }}</div>
@@ -177,6 +189,33 @@ function navigateTo(path: string) {
           <div class="stat-label">{{ stat.label }}</div>
           <div class="stat-value">{{ stat.value }}</div>
         </div>
+      </div>
+    </div>
+
+    <div v-if="costOverrunCount > 0 || inventoryWarningCount > 0 || expiredCount > 0" class="alerts-row">
+      <div v-if="costOverrunCount > 0" class="alert-card alert-danger" @click="navigateTo('/harvest')">
+        <div class="alert-icon">🔴</div>
+        <div class="alert-content">
+          <div class="alert-title">成本偏高预警</div>
+          <div class="alert-desc">{{ costOverrunCount }} 条采收记录实际产量超出预计，农资消耗按比例放大，成本偏高</div>
+        </div>
+        <div class="alert-arrow">→</div>
+      </div>
+      <div v-if="inventoryWarningCount > 0" class="alert-card alert-warning" @click="navigateTo('/inventory')">
+        <div class="alert-icon">⚠️</div>
+        <div class="alert-content">
+          <div class="alert-title">库存预警</div>
+          <div class="alert-desc">{{ inventoryWarningCount }} 项消耗品库存低于预警阈值，请及时补充</div>
+        </div>
+        <div class="alert-arrow">→</div>
+      </div>
+      <div v-if="expiredCount > 0" class="alert-card alert-expired" @click="navigateTo('/inventory')">
+        <div class="alert-icon">⏰</div>
+        <div class="alert-content">
+          <div class="alert-title">农资过期</div>
+          <div class="alert-desc">{{ expiredCount }} 项农资已过期，采收时将被阻止使用</div>
+        </div>
+        <div class="alert-arrow">→</div>
       </div>
     </div>
 
@@ -287,6 +326,79 @@ function navigateTo(path: string) {
   font-weight: 600;
   color: @text-primary;
   font-family: @font-family-serif;
+}
+
+.alerts-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.alert-card {
+  background: @bg-card;
+  border-radius: @radius-lg;
+  padding: 16px 20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  box-shadow: @shadow-sm;
+  cursor: pointer;
+  transition: all @transition-normal;
+  border-left: 4px solid;
+  animation: fadeInUp 0.5s ease-out both;
+
+  &:hover {
+    transform: translateY(-2px);
+    box-shadow: @shadow-md;
+  }
+
+  &.alert-danger {
+    border-left-color: #E53935;
+    background: rgba(229, 57, 53, 0.05);
+  }
+
+  &.alert-warning {
+    border-left-color: #F9A825;
+    background: rgba(249, 168, 37, 0.05);
+  }
+
+  &.alert-expired {
+    border-left-color: #FF6F00;
+    background: rgba(255, 111, 0, 0.05);
+  }
+}
+
+.alert-icon {
+  font-size: 28px;
+  flex-shrink: 0;
+}
+
+.alert-content {
+  flex: 1;
+
+  .alert-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: @text-primary;
+    margin-bottom: 2px;
+  }
+
+  .alert-desc {
+    font-size: 12px;
+    color: @text-secondary;
+    line-height: 1.4;
+  }
+}
+
+.alert-arrow {
+  font-size: 18px;
+  color: @text-secondary;
+  transition: transform @transition-normal;
+}
+
+.alert-card:hover .alert-arrow {
+  transform: translateX(4px);
 }
 
 .charts-row {

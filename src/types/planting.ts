@@ -1,4 +1,14 @@
+import type { InventoryCategory } from './inventory'
+
 export type PlantingStatus = 'planned' | 'planting' | 'growing' | 'harvested'
+
+export interface PlannedInput {
+  inventoryId: string
+  inventoryName?: string
+  category: InventoryCategory
+  plannedQuantity: number
+  unit: string
+}
 
 export interface PlantingPlan {
   id: string
@@ -12,6 +22,7 @@ export interface PlantingPlan {
   status: PlantingStatus
   expectedYield: number
   actualYield?: number
+  plannedInputs: PlannedInput[]
   remark?: string
   createdAt: string
 }

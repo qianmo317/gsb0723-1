@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed, h } from 'vue'
-import type { PlantingPlan, PlantingStatus } from '@/types'
+import { ref, reactive, onMounted, computed } from 'vue'
+import type { PlantingPlan, PlantingStatus, PlannedInput, Inventory, InventoryCategory } from '@/types'
 import { plantingStatusMap, cropTypes } from '@/types/planting'
+import { inventoryCategoryMap, isEquipment } from '@/types/inventory'
 import { usePlantingStore } from '@/stores/planting'
 import { usePlotsStore } from '@/stores/plots'
+import { useInventoryStore } from '@/stores/inventory'
+import { useHarvestStore } from '@/stores/harvest'
 import { getGrowthProgress, formatDate } from '@/utils/format'
 import {
   Button,
@@ -20,18 +23,24 @@ import {
   Tabs,
   Progress,
   Card,
-  Textarea
+  Textarea,
+  Table,
+  Switch,
+  Divider,
+  Empty
 } from '@arco-design/web-vue'
 import {
   IconEdit,
   IconDelete,
   IconPlus,
-  IconCalendar,
-  IconCheck
+  IconCheck,
+  IconTool
 } from '@arco-design/web-vue/es/icon'
 
 const plantingStore = usePlantingStore()
 const plotsStore = usePlotsStore()
+const inventoryStore = useInventoryStore()
+const harvestStore = useHarvestStore()
 
 const visible = ref(false)
 const statusVisible = ref(false)
@@ -39,6 +48,8 @@ const editingPlan = ref<PlantingPlan | null>(null)
 const currentStatusPlan = ref<PlantingPlan | null>(null)
 const activeTab = ref<PlantingStatus | 'all'>('all')
 const newStatus = ref<PlantingStatus>('planned')
+
+const plannedInputs = ref<PlannedInput[]>([])
 
 const formData = reactive({
   plotId: '',
@@ -75,6 +86,71 @@ const plotOptions = computed(() => {
   }))
 })
 
+const consumableInventoryOptions = computed(() => {
+  return inventoryStore.consumableItems.map(item => ({
+    value: item.id,
+    label: `${item.name} (${inventoryCategoryMap[item.category].label} · 库存 ${item.quantity}${item.unit})`
+  }))
+})
+
+const equipmentInventoryOptions = computed(() => {
+  return inventoryStore.equipmentItems.map(item => ({
+    value: item.id,
+    label: `${item.name} (${inventoryCategoryMap[item.category].label} · ${item.quantity}${item.unit})`
+  }))
+})
+
+function getInventoryItem(id: string): Inventory | undefined {
+  return inventoryStore.items.find(i => i.id === id)
+}
+
+function addPlannedInput() {
+  const firstConsumable = inventoryStore.consumableItems[0]
+  if (firstConsumable) {
+    plannedInputs.value.push({
+      inventoryId: firstConsumable.id,
+      inventoryName: firstConsumable.name,
+      category: firstConsumable.category,
+      plannedQuantity: 0,
+      unit: firstConsumable.unit
+    })
+  } else {
+    Message.warning('暂无可用农资，请先在库存中添加')
+  }
+}
+
+function addEquipmentInput() {
+  const firstEquip = inventoryStore.equipmentItems[0]
+  if (firstEquip) {
+    plannedInputs.value.push({
+      inventoryId: firstEquip.id,
+      inventoryName: firstEquip.name,
+      category: firstEquip.category,
+      plannedQuantity: 0,
+      unit: firstEquip.unit
+    })
+  } else {
+    Message.warning('暂无农具，请先在库存中添加')
+  }
+}
+
+function removePlannedInput(index: number) {
+  plannedInputs.value.splice(index, 1)
+}
+
+function onInventorySelect(index: number, inventoryId: string) {
+  const item = getInventoryItem(inventoryId)
+  if (item) {
+    plannedInputs.value[index] = {
+      ...plannedInputs.value[index],
+      inventoryId: item.id,
+      inventoryName: item.name,
+      category: item.category,
+      unit: item.unit
+    }
+  }
+}
+
 function handleAdd() {
   editingPlan.value = null
   Object.assign(formData, {
@@ -87,6 +163,7 @@ function handleAdd() {
     expectedYield: 0,
     remark: ''
   })
+  plannedInputs.value = []
   visible.value = true
 }
 
@@ -102,6 +179,7 @@ function handleEdit(plan: PlantingPlan) {
     expectedYield: plan.expectedYield,
     remark: plan.remark || ''
   })
+  plannedInputs.value = (plan.plannedInputs || []).map(pi => ({ ...pi }))
   visible.value = true
 }
 
@@ -137,9 +215,11 @@ async function handleSubmit() {
   try {
     await formRef.value?.validate()
     const plot = plotsStore.plots.find(p => p.id === formData.plotId)
+    const validInputs = plannedInputs.value.filter(pi => pi.inventoryId && pi.plannedQuantity > 0)
     const data = {
       ...formData,
-      plotName: plot?.name
+      plotName: plot?.name,
+      plannedInputs: validInputs
     }
     if (editingPlan.value) {
       await plantingStore.updatePlan(editingPlan.value.id, data)
@@ -150,7 +230,7 @@ async function handleSubmit() {
     }
     visible.value = false
   } catch (e: any) {
-    if (e.message) {
+    if (e?.message) {
       Message.error(e.message)
     }
   }
@@ -161,8 +241,36 @@ function getPlotName(plotId: string): string {
   return plot?.name || '未知地块'
 }
 
+function getPlanHarvestCount(planId: string): number {
+  return harvestStore.getRecordsByPlanId(planId).length
+}
+
+function getPlanActualYield(planId: string): number {
+  return harvestStore.getRecordsByPlanId(planId).reduce((s, h) => s + h.yield, 0)
+}
+
+function getCategoryLabel(category: InventoryCategory): string {
+  return inventoryCategoryMap[category]?.label || category
+}
+
+function getCategoryIcon(category: InventoryCategory): string {
+  return inventoryCategoryMap[category]?.icon || '📦'
+}
+
+const inputTableColumns = [
+  { title: '类型', slotName: 'category', width: 90 },
+  { title: '农资/农具', slotName: 'item', width: 240 },
+  { title: '预计用量', slotName: 'quantity', width: 150 },
+  { title: '', slotName: 'actions', width: 60 }
+]
+
 onMounted(async () => {
-  await Promise.all([plotsStore.fetchPlots(), plantingStore.fetchPlans()])
+  await Promise.all([
+    plotsStore.fetchPlots(),
+    plantingStore.fetchPlans(),
+    inventoryStore.fetchItems(),
+    harvestStore.fetchRecords()
+  ])
 })
 </script>
 
@@ -214,6 +322,27 @@ onMounted(async () => {
             <span class="info-label">🎯 预计产量</span>
             <span class="info-value">{{ plan.expectedYield }} 公斤</span>
           </div>
+          <div v-if="plan.actualYield !== undefined" class="info-item">
+            <span class="info-label">🌾 实际产量</span>
+            <span class="info-value" :class="{ 'over-yield': plan.actualYield > plan.expectedYield }">
+              {{ plan.actualYield }} 公斤
+              <Tag v-if="plan.actualYield > plan.expectedYield" color="red" size="small">超产</Tag>
+            </span>
+          </div>
+        </div>
+
+        <div v-if="plan.plannedInputs && plan.plannedInputs.length > 0" class="planned-inputs">
+          <div class="inputs-title">📋 本季投入计划</div>
+          <div class="inputs-list">
+            <div v-for="input in plan.plannedInputs" :key="input.inventoryId" class="input-tag-item">
+              <span class="input-cat-icon">{{ getCategoryIcon(input.category) }}</span>
+              <span class="input-name">{{ input.inventoryName }}</span>
+              <span class="input-qty">{{ input.plannedQuantity }} {{ input.unit }}</span>
+              <Tag v-if="isEquipment(input.category)" size="small" color="gray">
+                <IconTool style="margin-right: 2px" />农具
+              </Tag>
+            </div>
+          </div>
         </div>
 
         <div class="progress-section">
@@ -226,6 +355,11 @@ onMounted(async () => {
             :color="'#2E7D32'"
             :stroke-width="8"
           />
+        </div>
+
+        <div v-if="getPlanHarvestCount(plan.id) > 0" class="harvest-summary">
+          <span>🌾 已采收 {{ getPlanHarvestCount(plan.id) }} 次</span>
+          <span>共 {{ getPlanActualYield(plan.id) }} 公斤</span>
         </div>
 
         <div class="plan-actions">
@@ -249,14 +383,14 @@ onMounted(async () => {
       </div>
 
       <div v-if="filteredPlans.length === 0 && !plantingStore.loading" class="empty-state">
-        <div class="empty-icon">🌱</div>
-        <div class="empty-text">暂无种植计划</div>
+        <Empty description="暂无种植计划" />
       </div>
     </div>
 
     <Modal
       v-model:visible="visible"
       :title="editingPlan ? '编辑种植计划' : '新增种植计划'"
+      :style="{ width: '720px' }"
       @ok="handleSubmit"
       @cancel="visible = false"
     >
@@ -330,7 +464,76 @@ onMounted(async () => {
             <InputNumber v-model="formData.expectedYield" :min="0" style="width: 100%" />
           </Form.Item>
         </div>
-        <Form.Item label="备注" field="remark">
+
+        <Divider orientation="left">📦 本季农资投入计划</Divider>
+        <div class="inputs-help-text">
+          登记本地块本季预计使用的种子、化肥、农药等消耗品（采收时按产量比例自动扣减库存）和农具（仅登记使用次数）。
+        </div>
+        <div style="margin-bottom: 12px">
+          <Space>
+            <Button size="small" type="outline" @click="addPlannedInput">
+              <template #icon><IconPlus /></template>
+              添加消耗品
+            </Button>
+            <Button size="small" type="outline" @click="addEquipmentInput">
+              <template #icon><IconTool /></template>
+              添加农具
+            </Button>
+          </Space>
+        </div>
+        <Table
+          v-if="plannedInputs.length > 0"
+          :data="plannedInputs"
+          :columns="inputTableColumns"
+          :pagination="false"
+          size="small"
+        >
+          <template #category="{ rowIndex }">
+            <Tag size="small" :color="inventoryCategoryMap[plannedInputs[rowIndex].category]?.color">
+              {{ getCategoryIcon(plannedInputs[rowIndex].category) }}
+              {{ getCategoryLabel(plannedInputs[rowIndex].category) }}
+            </Tag>
+          </template>
+          <template #item="{ rowIndex }">
+            <Select
+              :model-value="plannedInputs[rowIndex].inventoryId"
+              placeholder="选择农资/农具"
+              size="small"
+              style="width: 100%"
+              @change="(val: string) => onInventorySelect(rowIndex, val)"
+            >
+              <Select.OptGroup v-if="!isEquipment(plannedInputs[rowIndex].category)" label="消耗品">
+                <Select.Option v-for="opt in consumableInventoryOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </Select.Option>
+              </Select.OptGroup>
+              <Select.OptGroup v-else label="农具">
+                <Select.Option v-for="opt in equipmentInventoryOptions" :key="opt.value" :value="opt.value">
+                  {{ opt.label }}
+                </Select.Option>
+              </Select.OptGroup>
+            </Select>
+          </template>
+          <template #quantity="{ rowIndex }">
+            <InputNumber
+              v-model="plannedInputs[rowIndex].plannedQuantity"
+              :min="0"
+              size="small"
+              style="width: 100%"
+              :placeholder="isEquipment(plannedInputs[rowIndex].category) ? '预计使用次数' : '预计用量'"
+            />
+          </template>
+          <template #actions="{ rowIndex }">
+            <Button size="mini" type="text" status="danger" @click="removePlannedInput(rowIndex)">
+              <IconDelete />
+            </Button>
+          </template>
+        </Table>
+        <div v-else class="no-inputs-hint">
+          暂未登记投入计划，点击上方按钮添加
+        </div>
+
+        <Form.Item label="备注" field="remark" style="margin-top: 16px">
           <Textarea v-model="formData.remark" :rows="3" placeholder="请输入备注" />
         </Form.Item>
       </Form>
@@ -436,11 +639,57 @@ export default { name: 'PlantingView' }
   .info-value {
     color: @text-primary;
     font-weight: 500;
+
+    &.over-yield {
+      color: @danger-color;
+      font-weight: 600;
+    }
+  }
+}
+
+.planned-inputs {
+  margin-bottom: 16px;
+  padding: 12px;
+  background: rgba(46, 125, 50, 0.05);
+  border-radius: @radius-md;
+
+  .inputs-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: @text-primary;
+    margin-bottom: 8px;
+  }
+
+  .inputs-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .input-tag-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+
+    .input-cat-icon {
+      font-size: 14px;
+    }
+
+    .input-name {
+      color: @text-primary;
+      flex: 1;
+    }
+
+    .input-qty {
+      color: @primary-color;
+      font-weight: 600;
+    }
   }
 }
 
 .progress-section {
-  margin-bottom: 16px;
+  margin-bottom: 12px;
   padding: 12px;
   background: rgba(46, 125, 50, 0.05);
   border-radius: @radius-md;
@@ -454,10 +703,42 @@ export default { name: 'PlantingView' }
   }
 }
 
+.harvest-summary {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: rgba(249, 168, 37, 0.08);
+  border-radius: @radius-md;
+  font-size: 13px;
+  color: @text-secondary;
+  margin-bottom: 12px;
+}
+
+.inputs-help-text {
+  font-size: 12px;
+  color: @text-secondary;
+  margin-bottom: 12px;
+  line-height: 1.5;
+}
+
+.no-inputs-hint {
+  padding: 16px;
+  text-align: center;
+  color: @text-secondary;
+  font-size: 13px;
+  background: @bg-color;
+  border-radius: @radius-md;
+}
+
 .plan-actions {
   padding-top: 16px;
   border-top: 1px solid @border-color;
   display: flex;
   justify-content: center;
+}
+
+.empty-state {
+  grid-column: 1 / -1;
+  padding: 40px;
 }
 </style>

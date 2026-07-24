@@ -1,4 +1,19 @@
+import type { InventoryCategory } from './inventory'
+
 export type PlantingStatus = 'planned' | 'planting' | 'growing' | 'harvested'
+
+// 会被按比例扣减的可消耗品类别
+export type ConsumableCategory = 'seed' | 'fertilizer' | 'pesticide'
+
+// 种植计划上登记的农资用量清单项
+export interface PlanMaterialItem {
+  inventoryId: string
+  inventoryName?: string
+  category: InventoryCategory     // seed|fertilizer|pesticide 扣减；tool 只记次数；other 不参与
+  plannedQty: number              // 消耗品：本季计划总用量
+  deductedQty: number             // 消耗品：累计已扣（防超扣/漏扣的账本）
+  plannedUses?: number            // 仅 tool：预计使用次数，绝不影响 quantity
+}
 
 export interface PlantingPlan {
   id: string
@@ -14,6 +29,8 @@ export interface PlantingPlan {
   actualYield?: number
   remark?: string
   createdAt: string
+  materials?: PlanMaterialItem[]  // 农资用量清单，老数据为 undefined
+  materialsSettled?: boolean      // 勾选"本次为最后一次收"后置 true
 }
 
 export const plantingStatusMap: Record<PlantingStatus, { label: string; color: string }> = {

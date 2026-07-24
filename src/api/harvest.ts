@@ -1,10 +1,19 @@
 import { request } from '@/utils/request'
-import type { HarvestRecord, HarvestStatistics } from '@/types'
+import type { HarvestRecord, HarvestStatistics, HarvestConfirmPayload, HarvestConfirmResult } from '@/types'
 
 export function getRecords(): Promise<HarvestRecord[]> {
   return request<HarvestRecord[]>({
     url: '/harvest',
     method: 'get'
+  })
+}
+
+// 确认采收（含农资按比例自动扣减）；返回 ok/record/failures
+export function confirmHarvest(data: HarvestConfirmPayload): Promise<HarvestConfirmResult> {
+  return request<HarvestConfirmResult>({
+    url: '/harvest/confirm',
+    method: 'post',
+    data
   })
 }
 
@@ -15,16 +24,10 @@ export function getRecord(id: string): Promise<HarvestRecord> {
   })
 }
 
-export function addRecord(data: Omit<HarvestRecord, 'id' | 'createdAt'>): Promise<HarvestRecord> {
-  return request<HarvestRecord>({
-    url: '/harvest',
-    method: 'post',
-    data
-  })
-}
 
-export function updateRecord(id: string, data: Partial<HarvestRecord>): Promise<HarvestRecord> {
-  return request<HarvestRecord>({
+// 编辑采收：后端会先回滚旧联动再按新数据重扣，返回 ok/record/failures
+export function updateRecord(id: string, data: Partial<HarvestRecord> & { isFinal?: boolean }): Promise<HarvestConfirmResult> {
+  return request<HarvestConfirmResult>({
     url: `/harvest/${id}`,
     method: 'put',
     data

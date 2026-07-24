@@ -124,13 +124,46 @@ function generateMockInventoryRecords(inventories: Inventory[]): InventoryRecord
 let cachedInventories: Inventory[] = []
 let cachedRecords: InventoryRecord[] = []
 
+// —— 供采收事务端点跨模块访问「权威缓存」的操作（闭包指向本模块缓存）——
+export function getInventoryCache(): Inventory[] {
+  return cachedInventories
+}
+
+export function getInventoryRecordCache(): InventoryRecord[] {
+  return cachedRecords
+}
+
+// 用同 id 的新对象替换缓存中的库存项（用于扣减与回滚还原）
+export function setInventoryInCache(inv: Inventory): void {
+  const idx = cachedInventories.findIndex(i => i.id === inv.id)
+  if (idx !== -1) {
+    cachedInventories[idx] = inv
+  }
+}
+
+export function addInventoryRecordToCache(record: InventoryRecord): void {
+  cachedRecords.push(record)
+}
+
+export function removeInventoryRecordFromCache(id: string): void {
+  const idx = cachedRecords.findIndex(r => r.id === id)
+  if (idx !== -1) {
+    cachedRecords.splice(idx, 1)
+  }
+}
+
 async function preloadData() {
   try {
     cachedInventories = await getAll<Inventory>('inventories')
-    cachedRecords = await getAll<InventoryRecord>('inventory_records')
+    cachedRecords = normalizeRecords(await getAll<InventoryRecord>('inventory_records'))
   } catch (e) {
     console.error('preloadData error:', e)
   }
+}
+
+// 老数据惰性归一：无 source 视作 manual
+function normalizeRecords(records: InventoryRecord[]): InventoryRecord[] {
+  return records.map(r => ({ ...r, source: r.source ?? 'manual' }))
 }
 
 async function initializeMockData() {
